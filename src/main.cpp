@@ -35,7 +35,6 @@
 // range: 1.7s * (54/20) = 4.59s full-scale fall.
 #define PEAK_HOLD_SECONDS 0.0f // time peak holds before decay starts; 0.0f = pure PPM spec (no hold)
 #define PEAK_FALL_MS 4590      // IEC 60268-10 Type I: 20dB/1.7s, scaled to 54dB
-
 #define PK_DECAY_FRAC_BITS 8
 const int32_t CONFIG_PK_DECAY_STEP_FRAC =
     (int32_t)(((int64_t)54 * 1000 * (1 << PK_DECAY_FRAC_BITS)) /
@@ -50,7 +49,7 @@ int32_t pk_decay_accum_diff = 0;
 const uint32_t CONFIG_PK_HOLD_FRAMES =
     (uint32_t)(PEAK_HOLD_SECONDS * AUDIO_FRAMES_PER_SECOND);
 
-// Two-stage rectified-average detector: reaches 99% in 300ms at 625us per block.
+// Two-stage average-rectified detector: reaches 99% in about 300ms at 625us per block.
 #define VU_RECTIFIED_ALPHA_Q16 899
 #define VU_RECTIFIED_FRAC_BITS 8
 #define VU_RECTIFIED_TO_PEAK_Q12 6434
@@ -414,7 +413,7 @@ void setup()
   HAL_TIM_Base_Start(&htim3);
 }
 
-static inline void update_rectified_average(uint32_t target_q8, uint32_t &average_q8)
+static inline void update_vu_average(uint32_t target_q8, uint32_t &average_q8)
 {
   if (target_q8 > average_q8)
   {
@@ -426,6 +425,8 @@ static inline void update_rectified_average(uint32_t target_q8, uint32_t &averag
   }
 }
 
+uint32_t integer_sqrt(uint64_t n);
+
 static void process_dma_block(uint32_t source_offset)
 {
   FrameMetrics &metrics = const_cast<FrameMetrics &>(metric_buffers[active_metrics_index]);
@@ -435,14 +436,12 @@ static void process_dma_block(uint32_t source_offset)
 
   uint32_t block_sum_ch0 = 0;
   uint32_t block_sum_ch1 = 0;
-
-  uint64_t sum_sq_ch0 = 0, sum_sq_ch1 = 0;
   uint32_t sum_abs_ch0 = 0, sum_abs_ch1 = 0, sum_abs_sum = 0, sum_abs_diff = 0;
+  uint64_t sum_sq_ch0 = 0, sum_sq_ch1 = 0, sum_sq_sum = 0, sum_sq_diff = 0;
   uint32_t frame_peak_ch0 = metrics.max_peak_ch0;
   uint32_t frame_peak_ch1 = metrics.max_peak_ch1;
   uint32_t frame_peak_sum = metrics.max_peak_sum;
   uint32_t frame_peak_diff = metrics.max_peak_diff;
-  uint32_t block_peak_ch0 = 0, block_peak_ch1 = 0, block_peak_sum = 0, block_peak_diff = 0;
 
   for (uint32_t index = 0; index < SAMPLES_PER_BLOCK; index++)
   {
@@ -464,29 +463,22 @@ static void process_dma_block(uint32_t source_offset)
 
     sum_sq_ch0 += (int64_t)ac_ch0 * ac_ch0;
     sum_sq_ch1 += (int64_t)ac_ch1 * ac_ch1;
+    sum_sq_sum += (int64_t)ac_sum * ac_sum;
+    sum_sq_diff += (int64_t)ac_diff * ac_diff;
     sum_abs_ch0 += abs_ch0;
     sum_abs_ch1 += abs_ch1;
     sum_abs_sum += abs_sum;
     sum_abs_diff += abs_diff;
 
-    if (abs_ch0 > block_peak_ch0)
-      block_peak_ch0 = abs_ch0;
-    if (abs_ch1 > block_peak_ch1)
-      block_peak_ch1 = abs_ch1;
-    if (abs_sum > block_peak_sum)
-      block_peak_sum = abs_sum;
-    if (abs_diff > block_peak_diff)
-      block_peak_diff = abs_diff;
+    if (abs_ch0 > frame_peak_ch0)
+      frame_peak_ch0 = abs_ch0;
+    if (abs_ch1 > frame_peak_ch1)
+      frame_peak_ch1 = abs_ch1;
+    if (abs_sum > frame_peak_sum)
+      frame_peak_sum = abs_sum;
+    if (abs_diff > frame_peak_diff)
+      frame_peak_diff = abs_diff;
   }
-
-  if (block_peak_ch0 > frame_peak_ch0)
-    frame_peak_ch0 = block_peak_ch0;
-  if (block_peak_ch1 > frame_peak_ch1)
-    frame_peak_ch1 = block_peak_ch1;
-  if (block_peak_sum > frame_peak_sum)
-    frame_peak_sum = block_peak_sum;
-  if (block_peak_diff > frame_peak_diff)
-    frame_peak_diff = block_peak_diff;
 
   metrics.max_peak_ch0 = frame_peak_ch0;
   metrics.max_peak_ch1 = frame_peak_ch1;
@@ -503,14 +495,14 @@ static void process_dma_block(uint32_t source_offset)
   uint32_t block_rectified_ch1_q8 = (sum_abs_ch1 << VU_RECTIFIED_FRAC_BITS) / SAMPLES_PER_BLOCK;
   uint32_t block_rectified_sum_q8 = (sum_abs_sum << VU_RECTIFIED_FRAC_BITS) / SAMPLES_PER_BLOCK;
   uint32_t block_rectified_diff_q8 = (sum_abs_diff << VU_RECTIFIED_FRAC_BITS) / SAMPLES_PER_BLOCK;
-  update_rectified_average(block_rectified_ch0_q8, vu_rectified_stage1_ch0_q8);
-  update_rectified_average(block_rectified_ch1_q8, vu_rectified_stage1_ch1_q8);
-  update_rectified_average(block_rectified_sum_q8, vu_rectified_stage1_sum_q8);
-  update_rectified_average(block_rectified_diff_q8, vu_rectified_stage1_diff_q8);
-  update_rectified_average(vu_rectified_stage1_ch0_q8, vu_rectified_stage2_ch0_q8);
-  update_rectified_average(vu_rectified_stage1_ch1_q8, vu_rectified_stage2_ch1_q8);
-  update_rectified_average(vu_rectified_stage1_sum_q8, vu_rectified_stage2_sum_q8);
-  update_rectified_average(vu_rectified_stage1_diff_q8, vu_rectified_stage2_diff_q8);
+  update_vu_average(block_rectified_ch0_q8, vu_rectified_stage1_ch0_q8);
+  update_vu_average(block_rectified_ch1_q8, vu_rectified_stage1_ch1_q8);
+  update_vu_average(block_rectified_sum_q8, vu_rectified_stage1_sum_q8);
+  update_vu_average(block_rectified_diff_q8, vu_rectified_stage1_diff_q8);
+  update_vu_average(vu_rectified_stage1_ch0_q8, vu_rectified_stage2_ch0_q8);
+  update_vu_average(vu_rectified_stage1_ch1_q8, vu_rectified_stage2_ch1_q8);
+  update_vu_average(vu_rectified_stage1_sum_q8, vu_rectified_stage2_sum_q8);
+  update_vu_average(vu_rectified_stage1_diff_q8, vu_rectified_stage2_diff_q8);
 
   frame_block_counter++;
   if (frame_block_counter >= BLOCKS_PER_DISPLAY)
@@ -640,10 +632,14 @@ void loop()
     int16_t final_vu_db_sum = value_to_db(calibrated_vu_sum);
     int16_t final_vu_db_diff = value_to_db(calibrated_vu_diff);
 
-    uint32_t peak_ch0_for_display = (frame.max_peak_ch0 <= 3) ? 0 : frame.max_peak_ch0;
-    uint32_t peak_ch1_for_display = (frame.max_peak_ch1 <= 3) ? 0 : frame.max_peak_ch1;
-    uint32_t peak_sum_for_display = (frame.max_peak_sum <= 3) ? 0 : frame.max_peak_sum;
-    uint32_t peak_diff_for_display = (frame.max_peak_diff <= 3) ? 0 : frame.max_peak_diff;
+    uint32_t peak_ch0 = frame.max_peak_ch0;
+    uint32_t peak_ch1 = frame.max_peak_ch1;
+    uint32_t peak_sum = frame.max_peak_sum;
+    uint32_t peak_diff = frame.max_peak_diff;
+    uint32_t peak_ch0_for_display = (peak_ch0 <= 3) ? 0 : peak_ch0;
+    uint32_t peak_ch1_for_display = (peak_ch1 <= 3) ? 0 : peak_ch1;
+    uint32_t peak_sum_for_display = (peak_sum <= 3) ? 0 : peak_sum;
+    uint32_t peak_diff_for_display = (peak_diff <= 3) ? 0 : peak_diff;
 
     int16_t inst_pk_db_ch0 = value_to_db(peak_ch0_for_display);
     int16_t inst_pk_db_ch1 = value_to_db(peak_ch1_for_display);
