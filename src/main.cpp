@@ -118,6 +118,11 @@ volatile uint32_t pk_hold_blocks_ch0 = 0;
 volatile uint32_t pk_hold_blocks_ch1 = 0;
 volatile uint32_t pk_hold_blocks_sum = 0;
 volatile uint32_t pk_hold_blocks_diff = 0;
+static int32_t peak_filter_prev1_ch0 = 0;
+static int32_t peak_filter_prev2_ch0 = 0;
+static int32_t peak_filter_prev1_ch1 = 0;
+static int32_t peak_filter_prev2_ch1 = 0;
+static bool peak_filter_initialized = false;
 uint32_t frame_block_counter = 0;
 
 ADC_HandleTypeDef hadc1;
@@ -507,11 +512,38 @@ static void process_dma_block(uint32_t source_offset)
     int32_t ac_ch1 = (int32_t)raw_ch1 - (int32_t)tracked_dc_ch1;
     int32_t ac_sum = rounded_half(ac_ch0 + ac_ch1);
     int32_t ac_diff = rounded_half(ac_ch0 - ac_ch1);
+    int32_t peak_ac_ch0 = ac_ch0;
+    int32_t peak_ac_ch1 = ac_ch1;
+
+    if (!peak_filter_initialized)
+    {
+      peak_filter_prev1_ch0 = ac_ch0;
+      peak_filter_prev2_ch0 = ac_ch0;
+      peak_filter_prev1_ch1 = ac_ch1;
+      peak_filter_prev2_ch1 = ac_ch1;
+      peak_filter_initialized = true;
+    }
+
+    peak_ac_ch0 = rounded_divide(
+        ac_ch0 + peak_filter_prev1_ch0 + peak_filter_prev2_ch0, 3);
+    peak_ac_ch1 = rounded_divide(
+        ac_ch1 + peak_filter_prev1_ch1 + peak_filter_prev2_ch1, 3);
+
+    peak_filter_prev2_ch0 = peak_filter_prev1_ch0;
+    peak_filter_prev1_ch0 = ac_ch0;
+    peak_filter_prev2_ch1 = peak_filter_prev1_ch1;
+    peak_filter_prev1_ch1 = ac_ch1;
+    const int32_t peak_ac_sum = rounded_half(peak_ac_ch0 + peak_ac_ch1);
+    const int32_t peak_ac_diff = rounded_half(peak_ac_ch0 - peak_ac_ch1);
 
     uint32_t abs_ch0 = ac_ch0 < 0 ? -ac_ch0 : ac_ch0;
     uint32_t abs_ch1 = ac_ch1 < 0 ? -ac_ch1 : ac_ch1;
     uint32_t abs_sum = ac_sum < 0 ? -ac_sum : ac_sum;
     uint32_t abs_diff = ac_diff < 0 ? -ac_diff : ac_diff;
+    uint32_t abs_peak_ch0 = peak_ac_ch0 < 0 ? -peak_ac_ch0 : peak_ac_ch0;
+    uint32_t abs_peak_ch1 = peak_ac_ch1 < 0 ? -peak_ac_ch1 : peak_ac_ch1;
+    uint32_t abs_peak_sum = peak_ac_sum < 0 ? -peak_ac_sum : peak_ac_sum;
+    uint32_t abs_peak_diff = peak_ac_diff < 0 ? -peak_ac_diff : peak_ac_diff;
 
     sum_sq_ch0 += (int64_t)ac_ch0 * ac_ch0;
     sum_sq_ch1 += (int64_t)ac_ch1 * ac_ch1;
@@ -522,14 +554,14 @@ static void process_dma_block(uint32_t source_offset)
     sum_abs_sum += abs_sum;
     sum_abs_diff += abs_diff;
 
-    if (abs_ch0 > block_peak_ch0)
-      block_peak_ch0 = abs_ch0;
-    if (abs_ch1 > block_peak_ch1)
-      block_peak_ch1 = abs_ch1;
-    if (abs_sum > block_peak_sum)
-      block_peak_sum = abs_sum;
-    if (abs_diff > block_peak_diff)
-      block_peak_diff = abs_diff;
+    if (abs_peak_ch0 > block_peak_ch0)
+      block_peak_ch0 = abs_peak_ch0;
+    if (abs_peak_ch1 > block_peak_ch1)
+      block_peak_ch1 = abs_peak_ch1;
+    if (abs_peak_sum > block_peak_sum)
+      block_peak_sum = abs_peak_sum;
+    if (abs_peak_diff > block_peak_diff)
+      block_peak_diff = abs_peak_diff;
   }
 
   update_peak_envelope(block_peak_ch0, pk_db_ch0, pk_hold_blocks_ch0,

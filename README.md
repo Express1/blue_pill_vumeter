@@ -6,7 +6,7 @@ Stereo audio VU and peak meter firmware for an STM32F103C8T6 "Blue Pill" board a
 
 ## Features
 
-- Stereo audio metering with VU ballistics and a sample-peak envelope updated per 120-sample DMA block, with IEC Type I decay.
+- Stereo audio metering with VU ballistics and a sample-peak envelope updated per 120-sample DMA block. The peak path uses a 3-sample moving average before peak detection and IEC Type I decay.
 - Selectable legacy `-40..+14 dB` and newer `-30..+14 dB` scales.
 - Optional sum/difference meters and a simplified linear-value scale.
 - Display backlight turns off after five minutes of silence.
