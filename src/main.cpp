@@ -31,23 +31,24 @@
 #define DISPLAY_SELECT_PB5 PB5
 #define DISPLAY_SELECT_PB4 PB4
 
-// Peak decay is applied at the 40ms display rate, scaled to the 54dB display
-// range: 1.7s * (54/20) = 4.59s full-scale fall.
+// Peak decay is applied once per 120-sample DMA block.
 #define PEAK_HOLD_SECONDS 0.0f // time peak holds before decay starts; 0.0f = pure PPM spec (no hold)
 #define PEAK_FALL_MS 4590      // IEC 60268-10 Type I: 20dB/1.7s, scaled to 54dB
-#define PK_DECAY_FRAC_BITS 8
+#define PK_DECAY_FRAC_BITS 16
 const int32_t CONFIG_PK_DECAY_STEP_FRAC =
-    (int32_t)(((int64_t)54 * 1000 * (1 << PK_DECAY_FRAC_BITS)) /
-              ((int64_t)PEAK_FALL_MS * AUDIO_FRAMES_PER_SECOND));
+    (int32_t)(((int64_t)54 * 1000 * (1 << PK_DECAY_FRAC_BITS) +
+               ((int64_t)PEAK_FALL_MS * BLOCKS_PER_DISPLAY *
+                AUDIO_FRAMES_PER_SECOND) / 2) /
+              ((int64_t)PEAK_FALL_MS * BLOCKS_PER_DISPLAY *
+               AUDIO_FRAMES_PER_SECOND));
 
-int32_t pk_decay_accum_ch0 = 0;
-int32_t pk_decay_accum_ch1 = 0;
-int32_t pk_decay_accum_sum = 0;
-int32_t pk_decay_accum_diff = 0;
+volatile int32_t pk_decay_accum_ch0 = 0;
+volatile int32_t pk_decay_accum_ch1 = 0;
+volatile int32_t pk_decay_accum_sum = 0;
+volatile int32_t pk_decay_accum_diff = 0;
 
-// Automated Core Multipliers Derived From Target Time Configurations
-const uint32_t CONFIG_PK_HOLD_FRAMES =
-    (uint32_t)(PEAK_HOLD_SECONDS * AUDIO_FRAMES_PER_SECOND);
+const uint32_t CONFIG_PK_HOLD_BLOCKS =
+    (uint32_t)(PEAK_HOLD_SECONDS * BLOCKS_PER_DISPLAY * AUDIO_FRAMES_PER_SECOND + 0.5f);
 
 // Two-stage average-rectified detector: reaches 99% in about 300ms at 625us per block.
 #define VU_RECTIFIED_ALPHA_Q16 899
@@ -87,10 +88,6 @@ struct FrameMetrics
 {
   uint64_t sum_squares_ch0;
   uint64_t sum_squares_ch1;
-  uint32_t max_peak_ch0;
-  uint32_t max_peak_ch1;
-  uint32_t max_peak_sum;
-  uint32_t max_peak_diff;
 };
 
 volatile FrameMetrics metric_buffers[2] = {};
@@ -109,14 +106,18 @@ uint32_t vu_rectified_stage2_sum_q8 = 0;
 uint32_t vu_rectified_stage2_diff_q8 = 0;
 
 // Active decibel storage values for loop persistence
-int16_t pk_db_ch0 = VU_DB_FLOOR;
-int16_t pk_db_ch1 = VU_DB_FLOOR;
-int16_t pk_db_sum = VU_DB_FLOOR;
-int16_t pk_db_diff = VU_DB_FLOOR;
-uint32_t pk_hold_timer_ch0 = 0;
-uint32_t pk_hold_timer_ch1 = 0;
-uint32_t pk_hold_timer_sum = 0;
-uint32_t pk_hold_timer_diff = 0;
+volatile int16_t pk_db_ch0 = VU_DB_SILENCE;
+volatile int16_t pk_db_ch1 = VU_DB_SILENCE;
+volatile int16_t pk_db_sum = VU_DB_SILENCE;
+volatile int16_t pk_db_diff = VU_DB_SILENCE;
+volatile bool pk_mask_ch0 = true;
+volatile bool pk_mask_ch1 = true;
+volatile bool pk_mask_sum = true;
+volatile bool pk_mask_diff = true;
+volatile uint32_t pk_hold_blocks_ch0 = 0;
+volatile uint32_t pk_hold_blocks_ch1 = 0;
+volatile uint32_t pk_hold_blocks_sum = 0;
+volatile uint32_t pk_hold_blocks_diff = 0;
 uint32_t frame_block_counter = 0;
 
 ADC_HandleTypeDef hadc1;
@@ -426,22 +427,73 @@ static inline void update_vu_average(uint32_t target_q8, uint32_t &average_q8)
 }
 
 uint32_t integer_sqrt(uint64_t n);
+int16_t value_to_db(uint32_t val);
+
+static inline int32_t rounded_half(int32_t value)
+{
+  return value >= 0 ? (value + 1) / 2 : (value - 1) / 2;
+}
+
+static inline int32_t rounded_divide(int32_t numerator, int32_t denominator)
+{
+  return numerator >= 0
+      ? (numerator + denominator / 2) / denominator
+      : (numerator - denominator / 2) / denominator;
+}
+
+static void update_peak_envelope(uint32_t block_peak,
+                                 volatile int16_t &peak_db,
+                                 volatile uint32_t &hold_blocks,
+                                 volatile int32_t &decay_accum,
+                                 bool suppress_attack)
+{
+  const int16_t instant_peak_db =
+      suppress_attack || block_peak <= 3 ? VU_DB_SILENCE : value_to_db(block_peak);
+  if (!suppress_attack && instant_peak_db >= peak_db)
+  {
+    peak_db = instant_peak_db;
+    hold_blocks = CONFIG_PK_HOLD_BLOCKS;
+    decay_accum = 0;
+    return;
+  }
+
+  if (hold_blocks > 0)
+  {
+    hold_blocks--;
+    return;
+  }
+  if (peak_db <= VU_DB_SILENCE)
+    return;
+
+  decay_accum += CONFIG_PK_DECAY_STEP_FRAC;
+  const int32_t whole_step = decay_accum >> PK_DECAY_FRAC_BITS;
+  if (whole_step > 0)
+  {
+    decay_accum -= whole_step << PK_DECAY_FRAC_BITS;
+    peak_db -= whole_step;
+    if (peak_db < VU_DB_SILENCE)
+    {
+      peak_db = VU_DB_SILENCE;
+      decay_accum = 0;
+    }
+  }
+}
 
 static void process_dma_block(uint32_t source_offset)
 {
   FrameMetrics &metrics = const_cast<FrameMetrics &>(metric_buffers[active_metrics_index]);
 
-  uint32_t tracked_dc_ch0 = dc_accum_ch0 >> 6;
-  uint32_t tracked_dc_ch1 = dc_accum_ch1 >> 6;
+  uint32_t tracked_dc_ch0 = (dc_accum_ch0 + 32) >> 6;
+  uint32_t tracked_dc_ch1 = (dc_accum_ch1 + 32) >> 6;
 
   uint32_t block_sum_ch0 = 0;
   uint32_t block_sum_ch1 = 0;
   uint32_t sum_abs_ch0 = 0, sum_abs_ch1 = 0, sum_abs_sum = 0, sum_abs_diff = 0;
   uint64_t sum_sq_ch0 = 0, sum_sq_ch1 = 0, sum_sq_sum = 0, sum_sq_diff = 0;
-  uint32_t frame_peak_ch0 = metrics.max_peak_ch0;
-  uint32_t frame_peak_ch1 = metrics.max_peak_ch1;
-  uint32_t frame_peak_sum = metrics.max_peak_sum;
-  uint32_t frame_peak_diff = metrics.max_peak_diff;
+  uint32_t block_peak_ch0 = 0;
+  uint32_t block_peak_ch1 = 0;
+  uint32_t block_peak_sum = 0;
+  uint32_t block_peak_diff = 0;
 
   for (uint32_t index = 0; index < SAMPLES_PER_BLOCK; index++)
   {
@@ -453,8 +505,8 @@ static void process_dma_block(uint32_t source_offset)
 
     int32_t ac_ch0 = (int32_t)raw_ch0 - (int32_t)tracked_dc_ch0;
     int32_t ac_ch1 = (int32_t)raw_ch1 - (int32_t)tracked_dc_ch1;
-    int32_t ac_sum = (ac_ch0 + ac_ch1) / 2;
-    int32_t ac_diff = (ac_ch0 - ac_ch1) / 2;
+    int32_t ac_sum = rounded_half(ac_ch0 + ac_ch1);
+    int32_t ac_diff = rounded_half(ac_ch0 - ac_ch1);
 
     uint32_t abs_ch0 = ac_ch0 < 0 ? -ac_ch0 : ac_ch0;
     uint32_t abs_ch1 = ac_ch1 < 0 ? -ac_ch1 : ac_ch1;
@@ -470,31 +522,47 @@ static void process_dma_block(uint32_t source_offset)
     sum_abs_sum += abs_sum;
     sum_abs_diff += abs_diff;
 
-    if (abs_ch0 > frame_peak_ch0)
-      frame_peak_ch0 = abs_ch0;
-    if (abs_ch1 > frame_peak_ch1)
-      frame_peak_ch1 = abs_ch1;
-    if (abs_sum > frame_peak_sum)
-      frame_peak_sum = abs_sum;
-    if (abs_diff > frame_peak_diff)
-      frame_peak_diff = abs_diff;
+    if (abs_ch0 > block_peak_ch0)
+      block_peak_ch0 = abs_ch0;
+    if (abs_ch1 > block_peak_ch1)
+      block_peak_ch1 = abs_ch1;
+    if (abs_sum > block_peak_sum)
+      block_peak_sum = abs_sum;
+    if (abs_diff > block_peak_diff)
+      block_peak_diff = abs_diff;
   }
 
-  metrics.max_peak_ch0 = frame_peak_ch0;
-  metrics.max_peak_ch1 = frame_peak_ch1;
-  metrics.max_peak_sum = frame_peak_sum;
-  metrics.max_peak_diff = frame_peak_diff;
+  update_peak_envelope(block_peak_ch0, pk_db_ch0, pk_hold_blocks_ch0,
+                       pk_decay_accum_ch0, pk_mask_ch0);
+  update_peak_envelope(block_peak_ch1, pk_db_ch1, pk_hold_blocks_ch1,
+                       pk_decay_accum_ch1, pk_mask_ch1);
+  update_peak_envelope(block_peak_sum, pk_db_sum, pk_hold_blocks_sum,
+                       pk_decay_accum_sum, pk_mask_sum);
+  update_peak_envelope(block_peak_diff, pk_db_diff, pk_hold_blocks_diff,
+                       pk_decay_accum_diff, pk_mask_diff);
 
-  dc_accum_ch0 = dc_accum_ch0 - (dc_accum_ch0 >> 6) + block_sum_ch0 / SAMPLES_PER_BLOCK;
-  dc_accum_ch1 = dc_accum_ch1 - (dc_accum_ch1 >> 6) + block_sum_ch1 / SAMPLES_PER_BLOCK;
+  const int32_t dc_delta_ch0 = rounded_divide(
+      static_cast<int32_t>(block_sum_ch0 * 64) -
+          static_cast<int32_t>(dc_accum_ch0 * SAMPLES_PER_BLOCK),
+      SAMPLES_PER_BLOCK * 64);
+  const int32_t dc_delta_ch1 = rounded_divide(
+      static_cast<int32_t>(block_sum_ch1 * 64) -
+          static_cast<int32_t>(dc_accum_ch1 * SAMPLES_PER_BLOCK),
+      SAMPLES_PER_BLOCK * 64);
+  dc_accum_ch0 += dc_delta_ch0;
+  dc_accum_ch1 += dc_delta_ch1;
 
   metrics.sum_squares_ch0 += sum_sq_ch0;
   metrics.sum_squares_ch1 += sum_sq_ch1;
 
-  uint32_t block_rectified_ch0_q8 = (sum_abs_ch0 << VU_RECTIFIED_FRAC_BITS) / SAMPLES_PER_BLOCK;
-  uint32_t block_rectified_ch1_q8 = (sum_abs_ch1 << VU_RECTIFIED_FRAC_BITS) / SAMPLES_PER_BLOCK;
-  uint32_t block_rectified_sum_q8 = (sum_abs_sum << VU_RECTIFIED_FRAC_BITS) / SAMPLES_PER_BLOCK;
-  uint32_t block_rectified_diff_q8 = (sum_abs_diff << VU_RECTIFIED_FRAC_BITS) / SAMPLES_PER_BLOCK;
+  uint32_t block_rectified_ch0_q8 =
+      ((sum_abs_ch0 << VU_RECTIFIED_FRAC_BITS) + SAMPLES_PER_BLOCK / 2) / SAMPLES_PER_BLOCK;
+  uint32_t block_rectified_ch1_q8 =
+      ((sum_abs_ch1 << VU_RECTIFIED_FRAC_BITS) + SAMPLES_PER_BLOCK / 2) / SAMPLES_PER_BLOCK;
+  uint32_t block_rectified_sum_q8 =
+      ((sum_abs_sum << VU_RECTIFIED_FRAC_BITS) + SAMPLES_PER_BLOCK / 2) / SAMPLES_PER_BLOCK;
+  uint32_t block_rectified_diff_q8 =
+      ((sum_abs_diff << VU_RECTIFIED_FRAC_BITS) + SAMPLES_PER_BLOCK / 2) / SAMPLES_PER_BLOCK;
   update_vu_average(block_rectified_ch0_q8, vu_rectified_stage1_ch0_q8);
   update_vu_average(block_rectified_ch1_q8, vu_rectified_stage1_ch1_q8);
   update_vu_average(block_rectified_sum_q8, vu_rectified_stage1_sum_q8);
@@ -511,10 +579,6 @@ static void process_dma_block(uint32_t source_offset)
     active_metrics_index ^= 1;
     metric_buffers[active_metrics_index].sum_squares_ch0 = 0;
     metric_buffers[active_metrics_index].sum_squares_ch1 = 0;
-    metric_buffers[active_metrics_index].max_peak_ch0 = 0;
-    metric_buffers[active_metrics_index].max_peak_ch1 = 0;
-    metric_buffers[active_metrics_index].max_peak_sum = 0;
-    metric_buffers[active_metrics_index].max_peak_diff = 0;
     ready_metrics_index = completed_index;
     frame_metrics_ready = true;
     frame_block_counter = 0;
@@ -545,21 +609,30 @@ uint32_t integer_sqrt(uint64_t n)
   return (uint32_t)x;
 }
 
-// Binary search table lookup for 45 discrete dB values from VU_DB_FLOOR to VU_DB_CEILING
+static uint32_t rounded_rms(uint64_t sum_squares, uint32_t sample_count)
+{
+  const uint32_t floor_rms = integer_sqrt(sum_squares / sample_count);
+  const uint64_t midpoint_squared =
+      4ULL * floor_rms * floor_rms + 4ULL * floor_rms + 1;
+  if (4ULL * sum_squares >= static_cast<uint64_t>(sample_count) * midpoint_squared &&
+      floor_rms < UINT32_MAX)
+    return floor_rms + 1;
+  return floor_rms;
+}
+
+// Binary search table lookup for -40 through +13 dB, with +14 as the ceiling.
 int16_t value_to_db(uint32_t val) {
-    // 54 thresholds, continuous coverage from VU_DB_FLOOR+1 (-39) through VU_DB_CEILING (+14).
-    // First 9 entries (-39..-31) are extrapolated to close the old table's dead zone;
-    // the remaining 45 (-30..+13) are the original, unchanged table.
+    // The first 10 entries (-40..-31) extend the scale below the original -30 dB range.
     static const uint16_t t[] = {
-      4, 5, 6, 7, 8, 9, 10, 11, 12,                                        // -39..-31 (new)
+      3, 4, 5, 6, 7, 8, 9, 10, 11, 12,                                     // -40..-31
       13, 15, 16, 18, 21, 23, 26, 29, 33, 37, 41, 46, 52, 58, 65, 73,
       82, 92, 104, 116, 130, 146, 164, 184, 207, 232, 260, 292, 327,
       367, 412, 462, 519, 582, 653, 733, 822, 922, 1035, 1161, 1303,
       1462, 1640, 1841, 2065
     };
-    const int N = sizeof(t) / sizeof(t[0]);   // 54
+    const int N = sizeof(t) / sizeof(t[0]);   // 55
 
-    if (val < t[0]) return VU_DB_FLOOR;         // true silence
+    if (val < t[0]) return VU_DB_SILENCE;       // below the display range
     if (val >= t[N - 1]) return VU_DB_CEILING;  // hard ceiling
 
     int lo = 1, hi = N - 1;
@@ -569,7 +642,7 @@ int16_t value_to_db(uint32_t val) {
         else lo = mid + 1;
     }
 
-    return (VU_DB_FLOOR + 1) + (lo - 1);   // t[0] → -39, climbing by 1 per bin
+    return VU_DB_FLOOR + (lo - 1);
 }
 
 
@@ -599,10 +672,6 @@ void loop()
     uint8_t ready_index = ready_metrics_index;
     frame.sum_squares_ch0 = metric_buffers[ready_index].sum_squares_ch0;
     frame.sum_squares_ch1 = metric_buffers[ready_index].sum_squares_ch1;
-    frame.max_peak_ch0 = metric_buffers[ready_index].max_peak_ch0;
-    frame.max_peak_ch1 = metric_buffers[ready_index].max_peak_ch1;
-    frame.max_peak_sum = metric_buffers[ready_index].max_peak_sum;
-    frame.max_peak_diff = metric_buffers[ready_index].max_peak_diff;
     vu_rectified_ch0_q8 = vu_rectified_stage2_ch0_q8;
     vu_rectified_ch1_q8 = vu_rectified_stage2_ch1_q8;
     vu_rectified_sum_q8 = vu_rectified_stage2_sum_q8;
@@ -614,8 +683,8 @@ void loop()
 
   if (display_frame_triggered)
   {
-    uint32_t raw_rms_ch0 = integer_sqrt(frame.sum_squares_ch0 / TOTAL_SAMPLES);
-    uint32_t raw_rms_ch1 = integer_sqrt(frame.sum_squares_ch1 / TOTAL_SAMPLES);
+    uint32_t raw_rms_ch0 = rounded_rms(frame.sum_squares_ch0, TOTAL_SAMPLES);
+    uint32_t raw_rms_ch1 = rounded_rms(frame.sum_squares_ch1, TOTAL_SAMPLES);
 
     if (raw_rms_ch0 <= 2)
       raw_rms_ch0 = 0;
@@ -632,151 +701,22 @@ void loop()
     int16_t final_vu_db_sum = value_to_db(calibrated_vu_sum);
     int16_t final_vu_db_diff = value_to_db(calibrated_vu_diff);
 
-    uint32_t peak_ch0 = frame.max_peak_ch0;
-    uint32_t peak_ch1 = frame.max_peak_ch1;
-    uint32_t peak_sum = frame.max_peak_sum;
-    uint32_t peak_diff = frame.max_peak_diff;
-    uint32_t peak_ch0_for_display = (peak_ch0 <= 3) ? 0 : peak_ch0;
-    uint32_t peak_ch1_for_display = (peak_ch1 <= 3) ? 0 : peak_ch1;
-    uint32_t peak_sum_for_display = (peak_sum <= 3) ? 0 : peak_sum;
-    uint32_t peak_diff_for_display = (peak_diff <= 3) ? 0 : peak_diff;
-
-    int16_t inst_pk_db_ch0 = value_to_db(peak_ch0_for_display);
-    int16_t inst_pk_db_ch1 = value_to_db(peak_ch1_for_display);
-    int16_t inst_pk_db_sum = value_to_db(peak_sum_for_display);
-    int16_t inst_pk_db_diff = value_to_db(peak_diff_for_display);
-
-    if (final_vu_db_ch0 == VU_DB_FLOOR)
-      inst_pk_db_ch0 = VU_DB_FLOOR;
-    if (final_vu_db_ch1 == VU_DB_FLOOR)
-      inst_pk_db_ch1 = VU_DB_FLOOR;
-    if (final_vu_db_sum == VU_DB_FLOOR)
-      inst_pk_db_sum = VU_DB_FLOOR;
-    if (final_vu_db_diff == VU_DB_FLOOR)
-      inst_pk_db_diff = VU_DB_FLOOR;
-
-    // Retain the strongest measured peak and decay it between stronger peaks.
-    if (inst_pk_db_ch0 >= pk_db_ch0)
-    {
-      pk_db_ch0 = inst_pk_db_ch0;
-      pk_hold_timer_ch0 = CONFIG_PK_HOLD_FRAMES;
-      pk_decay_accum_ch0 = 0;
-    }
-    else
-    {
-      if (pk_hold_timer_ch0 > 0)
-      {
-        pk_hold_timer_ch0--;
-      }
-      else if (pk_db_ch0 > VU_DB_FLOOR)
-      {
-        pk_decay_accum_ch0 += CONFIG_PK_DECAY_STEP_FRAC;
-        int32_t whole_step = pk_decay_accum_ch0 >> PK_DECAY_FRAC_BITS;
-        if (whole_step > 0)
-        {
-          pk_decay_accum_ch0 -= whole_step << PK_DECAY_FRAC_BITS;
-          pk_db_ch0 -= whole_step;
-          if (pk_db_ch0 < VU_DB_FLOOR)
-          {
-            pk_db_ch0 = VU_DB_FLOOR;
-            pk_decay_accum_ch0 = 0;
-          }
-        }
-      }
-    }
-
-    if (inst_pk_db_ch1 >= pk_db_ch1)
-    {
-      pk_db_ch1 = inst_pk_db_ch1;
-      pk_hold_timer_ch1 = CONFIG_PK_HOLD_FRAMES;
-      pk_decay_accum_ch1 = 0;
-    }
-    else
-    {
-      if (pk_hold_timer_ch1 > 0)
-      {
-        pk_hold_timer_ch1--;
-      }
-      else if (pk_db_ch1 > VU_DB_FLOOR)
-      {
-        pk_decay_accum_ch1 += CONFIG_PK_DECAY_STEP_FRAC;
-        int32_t whole_step = pk_decay_accum_ch1 >> PK_DECAY_FRAC_BITS;
-        if (whole_step > 0)
-        {
-          pk_decay_accum_ch1 -= whole_step << PK_DECAY_FRAC_BITS;
-          pk_db_ch1 -= whole_step;
-          if (pk_db_ch1 < VU_DB_FLOOR)
-          {
-            pk_db_ch1 = VU_DB_FLOOR;
-            pk_decay_accum_ch1 = 0;
-          }
-        }
-      }
-    }
-
-    if (inst_pk_db_sum >= pk_db_sum)
-    {
-      pk_db_sum = inst_pk_db_sum;
-      pk_hold_timer_sum = CONFIG_PK_HOLD_FRAMES;
-      pk_decay_accum_sum = 0;
-    }
-    else
-    {
-      if (pk_hold_timer_sum > 0)
-      {
-        pk_hold_timer_sum--;
-      }
-      else if (pk_db_sum > VU_DB_FLOOR)
-      {
-        pk_decay_accum_sum += CONFIG_PK_DECAY_STEP_FRAC;
-        int32_t whole_step = pk_decay_accum_sum >> PK_DECAY_FRAC_BITS;
-        if (whole_step > 0)
-        {
-          pk_decay_accum_sum -= whole_step << PK_DECAY_FRAC_BITS;
-          pk_db_sum -= whole_step;
-          if (pk_db_sum < VU_DB_FLOOR)
-          {
-            pk_db_sum = VU_DB_FLOOR;
-            pk_decay_accum_sum = 0;
-          }
-        }
-      }
-    }
-
-    if (inst_pk_db_diff >= pk_db_diff)
-    {
-      pk_db_diff = inst_pk_db_diff;
-      pk_hold_timer_diff = CONFIG_PK_HOLD_FRAMES;
-      pk_decay_accum_diff = 0;
-    }
-    else
-    {
-      if (pk_hold_timer_diff > 0)
-      {
-        pk_hold_timer_diff--;
-      }
-      else if (pk_db_diff > VU_DB_FLOOR)
-      {
-        pk_decay_accum_diff += CONFIG_PK_DECAY_STEP_FRAC;
-        int32_t whole_step = pk_decay_accum_diff >> PK_DECAY_FRAC_BITS;
-        if (whole_step > 0)
-        {
-          pk_decay_accum_diff -= whole_step << PK_DECAY_FRAC_BITS;
-          pk_db_diff -= whole_step;
-          if (pk_db_diff < VU_DB_FLOOR)
-          {
-            pk_db_diff = VU_DB_FLOOR;
-            pk_decay_accum_diff = 0;
-          }
-        }
-      }
-    }
+    noInterrupts();
+    pk_mask_ch0 = final_vu_db_ch0 == VU_DB_SILENCE;
+    pk_mask_ch1 = final_vu_db_ch1 == VU_DB_SILENCE;
+    pk_mask_sum = final_vu_db_sum == VU_DB_SILENCE;
+    pk_mask_diff = final_vu_db_diff == VU_DB_SILENCE;
+    const int16_t display_peak_ch0 = pk_db_ch0;
+    const int16_t display_peak_ch1 = pk_db_ch1;
+    const int16_t display_peak_sum = pk_db_sum;
+    const int16_t display_peak_diff = pk_db_diff;
+    interrupts();
 
     bool is_silent_now =
-        (final_vu_db_ch0 == VU_DB_FLOOR && pk_db_ch0 == VU_DB_FLOOR) &&
-        (final_vu_db_ch1 == VU_DB_FLOOR && pk_db_ch1 == VU_DB_FLOOR) &&
-        (final_vu_db_sum == VU_DB_FLOOR && pk_db_sum == VU_DB_FLOOR) &&
-        (final_vu_db_diff == VU_DB_FLOOR && pk_db_diff == VU_DB_FLOOR);
+        (final_vu_db_ch0 == VU_DB_SILENCE && display_peak_ch0 == VU_DB_SILENCE) &&
+        (final_vu_db_ch1 == VU_DB_SILENCE && display_peak_ch1 == VU_DB_SILENCE) &&
+        (final_vu_db_sum == VU_DB_SILENCE && display_peak_sum == VU_DB_SILENCE) &&
+        (final_vu_db_diff == VU_DB_SILENCE && display_peak_diff == VU_DB_SILENCE);
 
     // Count one-second windows of audio frames. A window is considered
     // silent or active only when at least 20 of its nominal 25 frames agree.
@@ -839,17 +779,17 @@ void loop()
 
     if (display_is_on && should_update_display)
     {
-      create_bar(final_vu_db_ch0, pk_db_ch0);
+      create_bar(final_vu_db_ch0, display_peak_ch0);
       send_bar(new_display_mode ? 0 : 20,
                new_display_mode ? NEW_L_BAR_Y : L_R_HEIGHT + BLOCK_ROW1_OFF);
-      create_bar(final_vu_db_ch1, pk_db_ch1);
+      create_bar(final_vu_db_ch1, display_peak_ch1);
       send_bar(new_display_mode ? 0 : 20,
                new_display_mode ? NEW_R_BAR_Y : L_R_HEIGHT + BLOCK_ROW2_OFF);
       if (!new_display_mode)
       {
-        create_bar(final_vu_db_sum, pk_db_sum);
+        create_bar(final_vu_db_sum, display_peak_sum);
         send_bar(20, S_D_HEIGHT + BLOCK_ROW1_OFF);
-        create_bar(final_vu_db_diff, pk_db_diff);
+        create_bar(final_vu_db_diff, display_peak_diff);
         send_bar(20, S_D_HEIGHT + BLOCK_ROW2_OFF);
       }
     }
@@ -860,13 +800,13 @@ void loop()
       Serial.print(',');
       Serial.print(final_vu_db_ch0);
       Serial.print(',');
-      Serial.print(pk_db_ch0);
+      Serial.print(display_peak_ch0);
       Serial.print('\t');
       Serial.print(raw_rms_ch1);
       Serial.print(',');
       Serial.print(final_vu_db_ch1);
       Serial.print(',');
-      Serial.print(pk_db_ch1);
+      Serial.print(display_peak_ch1);
       Serial.print('\t');
       Serial.println(frame_work_percent);
     }
@@ -875,8 +815,8 @@ void loop()
     {
       draw_audio_metrics(new_display_mode ? 0 : 20,
                          new_display_mode ? NEW_METRICS_Y : 205,
-                         raw_rms_ch0, final_vu_db_ch0, pk_db_ch0,
-                         raw_rms_ch1, final_vu_db_ch1, pk_db_ch1,
+                         raw_rms_ch0, final_vu_db_ch0, display_peak_ch0,
+                         raw_rms_ch1, final_vu_db_ch1, display_peak_ch1,
                          frame_work_percent);
     }
 
@@ -888,11 +828,8 @@ void loop()
       if (now - last_report >= 1000)
       {
         last_report = now;
-        uint32_t average_frame_work_us = frame_work_total_us / AUDIO_FRAMES_PER_SECOND;
-        frame_work_percent =
-            (average_frame_work_us * 100UL) / (1000000UL / AUDIO_FRAMES_PER_SECOND);
-        // Serial.print(average_frame_work_us);
-        // Serial.print('\t');
+        frame_work_percent = static_cast<uint32_t>(
+            (static_cast<uint64_t>(frame_work_total_us) * 100 + 500000) / 1000000);
         // Serial.print(frame_work_percent);
         // Serial.println('%');
         frame_work_total_us = 0;

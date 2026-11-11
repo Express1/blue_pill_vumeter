@@ -5,6 +5,7 @@
 
 // VU scale range — change these two and everything else (segment count, bar width) follows.
 #define VU_DB_FLOOR      (-40)
+#define VU_DB_SILENCE    (VU_DB_FLOOR - 1)
 #define VU_DB_CEILING    14
 #define VU_NUM_SEGMENTS  (VU_DB_CEILING - VU_DB_FLOOR + 1)   // 55
 #define VU_NEW_DB_FLOOR  (-30)

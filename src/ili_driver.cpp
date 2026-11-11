@@ -35,11 +35,11 @@
 #define VU_COLOR(color) static_cast<uint16_t>( \
     (((((color) >> 11) & 0x1F) * 6 / 6) << 11) | \
     (((((color) >> 5) & 0x3F) * 6 / 6) << 5) | \
-    ((((color) & 0x1F) * 4 / 6)) )
+    ((((color) & 0x1F) * 4 + 3) / 6) )
 #define DARK_COLOR(color) static_cast<uint16_t>( \
-    (((((color) >> 11) & 0x1F) * 1 / 4) << 11) | \
-    (((((color) >> 5) & 0x3F) * 1 / 4) << 5) | \
-    ((((color) & 0x1F) * 1 / 4)) )
+    ((((((color) >> 11) & 0x1F) + 2) / 4) << 11) | \
+    ((((((color) >> 5) & 0x3F) + 2) / 4) << 5) | \
+    (((((color) & 0x1F) + 2) / 4)) )
 
 // spi dma
 volatile bool bar_dma_busy = false;
@@ -205,7 +205,7 @@ void create_bar(int vu, int peak)
     if (peak < floor) peak = floor;
     if (peak > VU_DB_CEILING) peak = VU_DB_CEILING;
 
-    bool vu_is_floor = new_display_mode ? vu_below_floor : vu <= floor;
+    bool vu_is_floor = vu_below_floor;
 
     uint16_t segmentColors[VU_NUM_SEGMENTS];
     for (int segment = 0; segment < num_segments; segment++) {
