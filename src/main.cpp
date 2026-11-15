@@ -489,7 +489,7 @@ static void process_dma_block(uint32_t source_offset)
   uint32_t block_sum_ch0 = 0;
   uint32_t block_sum_ch1 = 0;
   uint32_t sum_abs_ch0 = 0, sum_abs_ch1 = 0, sum_abs_sum = 0, sum_abs_diff = 0;
-  uint64_t sum_sq_ch0 = 0, sum_sq_ch1 = 0, sum_sq_sum = 0, sum_sq_diff = 0;
+  uint64_t sum_sq_ch0 = 0, sum_sq_ch1 = 0;
   uint32_t block_peak_ch0 = 0;
   uint32_t block_peak_ch1 = 0;
   uint32_t block_peak_sum = 0;
@@ -515,8 +515,6 @@ static void process_dma_block(uint32_t source_offset)
 
     sum_sq_ch0 += (int64_t)ac_ch0 * ac_ch0;
     sum_sq_ch1 += (int64_t)ac_ch1 * ac_ch1;
-    sum_sq_sum += (int64_t)ac_sum * ac_sum;
-    sum_sq_diff += (int64_t)ac_diff * ac_diff;
     sum_abs_ch0 += abs_ch0;
     sum_abs_ch1 += abs_ch1;
     sum_abs_sum += abs_sum;
