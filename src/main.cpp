@@ -7,11 +7,21 @@
 #include "ili_driver.h"
 #include <SPI.h>
 #include <string.h>
+#include <math.h>
 
 #define SAMPLES_PER_BLOCK 120
 #define TOTAL_BUF_LEN (SAMPLES_PER_BLOCK * 2)
 #define BLOCKS_PER_DISPLAY 64
 #define TOTAL_SAMPLES (SAMPLES_PER_BLOCK * BLOCKS_PER_DISPLAY) // 7,680 samples
+#define DEBUG_STATS_FRAMES 10
+#define REL_BUTTON_PIN PB12
+#define DEBUG_STATS_Y 154
+#define DEBUG_METRICS_Y 216
+#define DEBUG_L_R_HEIGHT 0
+#define DEBUG_S_D_HEIGHT 80
+#define DEBUG_BLOCK_ROW2_OFF 28
+#define RMS_MILLIVOLTS_PER_ADC_COUNT 1.0
+#define RMS_REFERENCE_MILLIVOLTS 300.0
 // turn off display if the audio is silent for this many seconds
 #define DISPLAY_OFF_SILENCE_SECONDS 300
 #define AUDIO_FRAMES_PER_SECOND 25
@@ -88,12 +98,44 @@ struct FrameMetrics
 {
   uint64_t sum_squares_ch0;
   uint64_t sum_squares_ch1;
+  uint32_t max_peak_ch0;
+  uint32_t max_peak_ch1;
+  uint32_t sequence;
 };
 
 volatile FrameMetrics metric_buffers[2] = {};
 volatile uint8_t active_metrics_index = 0;
 volatile uint8_t ready_metrics_index = 0;
 volatile bool frame_metrics_ready = false;
+static uint32_t completed_frame_sequence = 0;
+
+struct DebugAudioChannelStats
+{
+  int32_t rms_millivolts_hundredths;
+  int32_t db_hundredths;
+  int32_t peak_millivolts;
+  int32_t peak_to_peak_millivolts;
+  int32_t crest_factor_hundredths;
+  bool signal_valid;
+};
+
+struct DebugAudioStats
+{
+  DebugAudioChannelStats left;
+  DebugAudioChannelStats right;
+};
+
+static DebugAudioStats latest_debug_stats = {};
+static DebugAudioStats rel_reference_stats = {};
+static int16_t latest_sum_db = VU_DB_SILENCE;
+static int16_t latest_difference_db = VU_DB_SILENCE;
+static bool latest_debug_stats_valid = false;
+static bool over_range_warning_visible = false;
+static bool rel_mode_enabled = false;
+static bool debug_stats_dirty = false;
+static bool rel_button_last_high = true;
+static bool rel_button_stable_high = true;
+static uint32_t rel_button_changed_at_ms = 0;
 
 // Cascaded low-pass stages emulate the inertia of a mechanical VU movement.
 uint32_t vu_rectified_stage1_ch0_q8 = 0;
@@ -286,17 +328,30 @@ static void draw_new_layout(bool simple_scale)
   ili_drawString(250, header_y, "PPM", COLOR_BLUE);
 }
 
-static void draw_block(int top_y, const char *row1_label, const char *row2_label)
+static void draw_block(int top_y, const char *row1_label, const char *row2_label,
+                       int row2_offset = BLOCK_ROW2_OFF)
 {
   draw_scale(top_y + BLOCK_TOP_LABEL_OFF, top_y + BLOCK_TOP_LINE_OFF, top_y + BLOCK_TOP_TICK_OFF);
   ili_drawString(7, top_y + BLOCK_ROW1_OFF, row1_label, COLOR_YELLOW);
-  ili_drawString(7, top_y + BLOCK_ROW2_OFF, row2_label, COLOR_YELLOW);
+  ili_drawString(7, top_y + row2_offset, row2_label, COLOR_YELLOW);
   draw_scale(top_y + BLOCK_BOTTOM_LABEL_OFF, top_y + BLOCK_BOTTOM_LINE_OFF, top_y + BLOCK_BOTTOM_TICK_OFF);
 
   int header_y = top_y + BLOCK_HEADER_OFF;
   ili_drawString(136, header_y, "VU RANGE", COLOR_YELLOW);
   ili_drawString(225, header_y, "|", COLOR_RED);
   ili_drawString(250, header_y, "PPM", COLOR_BLUE);
+}
+
+static void draw_legacy_layout()
+{
+  const int left_right_height =
+      debug_info_mode ? DEBUG_L_R_HEIGHT : L_R_HEIGHT;
+  const int sum_diff_height =
+      debug_info_mode ? DEBUG_S_D_HEIGHT : S_D_HEIGHT;
+  const int row2_offset =
+      debug_info_mode ? DEBUG_BLOCK_ROW2_OFF : BLOCK_ROW2_OFF;
+  draw_block(left_right_height, "L", "R", row2_offset);
+  draw_block(sum_diff_height, "S", "D", row2_offset);
 }
 
 void setup()
@@ -310,6 +365,13 @@ void setup()
   new_display_mode = pb5_high != pb4_high;
   simple_scale_mode = !pb5_high && pb4_high;
   debug_info_mode = !pb5_high && !pb4_high;
+  if (debug_info_mode)
+  {
+    pinMode(REL_BUTTON_PIN, INPUT_PULLUP);
+    rel_button_last_high = digitalRead(REL_BUTTON_PIN) == HIGH;
+    rel_button_stable_high = rel_button_last_high;
+    rel_button_changed_at_ms = millis();
+  }
   ili_set_display_mode(new_display_mode);
 
   pinMode(LCD_BACKLIGHT_PIN, OUTPUT);
@@ -325,8 +387,7 @@ void setup()
   }
   else
   {
-    draw_block(L_R_HEIGHT, "L", "R");
-    draw_block(S_D_HEIGHT, "S", "D");
+    draw_legacy_layout();
   }
 
   // 1. Clock Power Declarations
@@ -552,6 +613,10 @@ static void process_dma_block(uint32_t source_offset)
 
   metrics.sum_squares_ch0 += sum_sq_ch0;
   metrics.sum_squares_ch1 += sum_sq_ch1;
+  if (block_peak_ch0 > metrics.max_peak_ch0)
+    metrics.max_peak_ch0 = block_peak_ch0;
+  if (block_peak_ch1 > metrics.max_peak_ch1)
+    metrics.max_peak_ch1 = block_peak_ch1;
 
   uint32_t block_rectified_ch0_q8 =
       ((sum_abs_ch0 << VU_RECTIFIED_FRAC_BITS) + SAMPLES_PER_BLOCK / 2) / SAMPLES_PER_BLOCK;
@@ -574,9 +639,12 @@ static void process_dma_block(uint32_t source_offset)
   if (frame_block_counter >= BLOCKS_PER_DISPLAY)
   {
     uint8_t completed_index = active_metrics_index;
+    metric_buffers[completed_index].sequence = ++completed_frame_sequence;
     active_metrics_index ^= 1;
     metric_buffers[active_metrics_index].sum_squares_ch0 = 0;
     metric_buffers[active_metrics_index].sum_squares_ch1 = 0;
+    metric_buffers[active_metrics_index].max_peak_ch0 = 0;
+    metric_buffers[active_metrics_index].max_peak_ch1 = 0;
     ready_metrics_index = completed_index;
     frame_metrics_ready = true;
     frame_block_counter = 0;
@@ -618,6 +686,280 @@ static uint32_t rounded_rms(uint64_t sum_squares, uint32_t sample_count)
   return floor_rms;
 }
 
+static int32_t rounded_hundredths(double value)
+{
+  const double scaled = value * 100.0;
+  return static_cast<int32_t>(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+}
+
+static DebugAudioChannelStats calculate_channel_debug_stats(
+    uint64_t sum_squares, uint32_t peak)
+{
+  const uint32_t sample_count = TOTAL_SAMPLES * DEBUG_STATS_FRAMES;
+  const double rms_mv = sqrt(static_cast<double>(sum_squares) / sample_count) *
+                        RMS_MILLIVOLTS_PER_ADC_COUNT;
+  const double peak_mv = peak * RMS_MILLIVOLTS_PER_ADC_COUNT;
+
+  DebugAudioChannelStats stats = {};
+  stats.rms_millivolts_hundredths = rounded_hundredths(rms_mv);
+  stats.peak_millivolts = static_cast<int32_t>(peak_mv + 0.5);
+  stats.peak_to_peak_millivolts = stats.peak_millivolts * 2;
+  stats.signal_valid = rms_mv > 0.0;
+  if (stats.signal_valid)
+  {
+    stats.db_hundredths =
+        rounded_hundredths(20.0 * log10(rms_mv / RMS_REFERENCE_MILLIVOLTS));
+    if (peak_mv > 0.0)
+      stats.crest_factor_hundredths =
+          rounded_hundredths(peak_mv / rms_mv);
+  }
+  return stats;
+}
+
+static DebugAudioStats calculate_debug_stats(uint64_t sum_squares_ch0,
+                                             uint64_t sum_squares_ch1,
+                                             uint32_t peak_ch0,
+                                             uint32_t peak_ch1)
+{
+  DebugAudioStats stats = {};
+  stats.left = calculate_channel_debug_stats(sum_squares_ch0, peak_ch0);
+  stats.right = calculate_channel_debug_stats(sum_squares_ch1, peak_ch1);
+  return stats;
+}
+
+static bool debug_stats_exceed_max_13_db(const DebugAudioStats &stats)
+{
+  return latest_debug_stats_valid &&
+         ((stats.left.signal_valid && stats.left.db_hundredths > 1300) ||
+          (stats.right.signal_valid && stats.right.db_hundredths > 1300));
+}
+
+static bool debug_stats_below_min_35_db(const DebugAudioStats &stats)
+{
+  return latest_debug_stats_valid &&
+         ((!stats.left.signal_valid || stats.left.db_hundredths < -3500) ||
+          (!stats.right.signal_valid || stats.right.db_hundredths < -3500));
+}
+
+static void append_literal(char *line, size_t &position, const char *text)
+{
+  while (*text)
+    line[position++] = *text++;
+}
+
+static void append_padded_field(char *line, size_t &position,
+                                uint8_t width, const char *text)
+{
+  const size_t length = strlen(text);
+  if (length > width)
+  {
+    memset(line + position, '#', width);
+    position += width;
+    return;
+  }
+
+  const size_t padding = width - length;
+  memset(line + position, ' ', padding);
+  position += padding;
+  memcpy(line + position, text, length);
+  position += length;
+}
+
+static void append_hundredths_field(char *line, size_t &position,
+                                    uint8_t width, int32_t value,
+                                    bool force_sign)
+{
+  const bool negative = value < 0;
+  const int64_t magnitude = negative ? -static_cast<int64_t>(value) : value;
+  char formatted[16] = {};
+  const char *sign = negative ? "-" : (force_sign ? "+" : "");
+
+  for (int precision = 2; precision >= 0; precision--)
+  {
+    uint64_t whole = 0;
+    uint32_t fraction = 0;
+    if (precision == 2)
+    {
+      whole = static_cast<uint64_t>(magnitude) / 100;
+      fraction = static_cast<uint32_t>(magnitude) % 100;
+      snprintf(formatted, sizeof(formatted), "%s%lu.%02lu", sign,
+               static_cast<unsigned long>(whole),
+               static_cast<unsigned long>(fraction));
+    }
+    else if (precision == 1)
+    {
+      const uint64_t tenths = (static_cast<uint64_t>(magnitude) + 5) / 10;
+      whole = tenths / 10;
+      fraction = static_cast<uint32_t>(tenths % 10);
+      snprintf(formatted, sizeof(formatted), "%s%lu.%lu", sign,
+               static_cast<unsigned long>(whole),
+               static_cast<unsigned long>(fraction));
+    }
+    else
+    {
+      whole = (static_cast<uint64_t>(magnitude) + 50) / 100;
+      snprintf(formatted, sizeof(formatted), "%s%lu", sign,
+               static_cast<unsigned long>(whole));
+    }
+
+    if (strlen(formatted) <= width)
+      break;
+  }
+
+  append_padded_field(line, position, width, formatted);
+}
+
+static void append_integer_field(char *line, size_t &position,
+                                 uint8_t width, int32_t value,
+                                 bool force_sign)
+{
+  const bool negative = value < 0;
+  const uint64_t magnitude = negative
+      ? -static_cast<int64_t>(value)
+      : static_cast<uint64_t>(value);
+  const char *sign = negative ? "-" : (force_sign ? "+" : "");
+  char formatted[16];
+  snprintf(formatted, sizeof(formatted), "%s%lu", sign,
+           static_cast<unsigned long>(magnitude));
+  append_padded_field(line, position, width, formatted);
+}
+
+static void append_debug_stats_header_channel(char *line, size_t &position)
+{
+  append_padded_field(line, position, 6, "RMSmV");
+  append_literal(line, position, "    ");
+  append_padded_field(line, position, 5, "dB");
+  append_literal(line, position, "    ");
+  append_padded_field(line, position, 6, "Vp");
+  append_literal(line, position, "    ");
+  append_padded_field(line, position, 6, "Vpp");
+  append_literal(line, position, "    ");
+  append_padded_field(line, position, 5, "Crest");
+}
+
+static void append_debug_stats_channel(char *line, size_t &position,
+                                       const DebugAudioChannelStats &stats)
+{
+  append_hundredths_field(line, position, 6,
+                          stats.rms_millivolts_hundredths, false);
+  append_literal(line, position, "    ");
+  if (stats.signal_valid)
+    append_hundredths_field(line, position, 5, stats.db_hundredths, false);
+  else
+    append_padded_field(line, position, 5, "---");
+  append_literal(line, position, "    ");
+  append_integer_field(line, position, 6, stats.peak_millivolts, false);
+  append_literal(line, position, "    ");
+  append_integer_field(line, position, 6, stats.peak_to_peak_millivolts, false);
+  append_literal(line, position, "    ");
+  if (stats.signal_valid)
+    append_hundredths_field(line, position, 5, stats.crest_factor_hundredths, false);
+  else
+    append_padded_field(line, position, 5, "---");
+}
+
+static void append_relative_stats_channel(char *line, size_t &position,
+                                          const DebugAudioChannelStats &current,
+                                          const DebugAudioChannelStats &reference)
+{
+  append_hundredths_field(
+      line, position, 6,
+      current.rms_millivolts_hundredths - reference.rms_millivolts_hundredths,
+      true);
+  append_literal(line, position, "    ");
+  if (current.signal_valid && reference.signal_valid)
+    append_hundredths_field(line, position, 5,
+                            current.db_hundredths - reference.db_hundredths,
+                            true);
+  else
+    append_padded_field(line, position, 5, "---");
+  append_literal(line, position, "    ");
+  append_integer_field(line, position, 6,
+                       current.peak_millivolts - reference.peak_millivolts,
+                       true);
+  append_literal(line, position, "    ");
+  append_integer_field(line, position, 6,
+                       current.peak_to_peak_millivolts -
+                           reference.peak_to_peak_millivolts,
+                       true);
+}
+
+static void build_debug_stats_lines(char *header, char *left, char *right,
+                                    char *relative_left, char *relative_right)
+{
+  size_t position = 0;
+  append_literal(header, position, "     ");
+  append_debug_stats_header_channel(header, position);
+  header[position] = '\0';
+
+  position = 0;
+  append_literal(left, position, "L    ");
+  append_debug_stats_channel(left, position, latest_debug_stats.left);
+  left[position] = '\0';
+
+  position = 0;
+  append_literal(right, position, "R    ");
+  append_debug_stats_channel(right, position, latest_debug_stats.right);
+  right[position] = '\0';
+
+  if (!rel_mode_enabled)
+  {
+    relative_left[0] = '\0';
+    relative_right[0] = '\0';
+    return;
+  }
+
+  position = 0;
+  append_literal(relative_left, position, "REL L");
+  append_relative_stats_channel(relative_left, position, latest_debug_stats.left,
+                                rel_reference_stats.left);
+  relative_left[position] = '\0';
+
+  position = 0;
+  append_literal(relative_right, position, "REL R");
+  append_relative_stats_channel(relative_right, position, latest_debug_stats.right,
+                                rel_reference_stats.right);
+  relative_right[position] = '\0';
+}
+
+static bool update_rel_button(uint32_t now_ms)
+{
+  const bool reading_high = digitalRead(REL_BUTTON_PIN) == HIGH;
+  if (reading_high != rel_button_last_high)
+  {
+    rel_button_last_high = reading_high;
+    rel_button_changed_at_ms = now_ms;
+  }
+
+  if (reading_high == rel_button_stable_high ||
+      now_ms - rel_button_changed_at_ms < 25)
+    return false;
+
+  rel_button_stable_high = reading_high;
+  if (rel_button_stable_high)
+    return false;
+
+  if (rel_mode_enabled)
+    rel_mode_enabled = false;
+  else if (latest_debug_stats_valid)
+  {
+    rel_reference_stats = latest_debug_stats;
+    rel_mode_enabled = true;
+  }
+  else
+    return false;
+
+  return true;
+}
+
+static void format_debug_db(char *text, size_t text_size, int16_t value)
+{
+  if (value == VU_DB_SILENCE)
+    snprintf(text, text_size, "---");
+  else
+    snprintf(text, text_size, "%+d", value);
+}
+
 // Binary search table lookup for -40 through +13 dB, with +14 as the ceiling.
 int16_t value_to_db(uint32_t val) {
     // The first 10 entries (-40..-31) extend the scale below the original -30 dB range.
@@ -654,6 +996,12 @@ void loop()
   static uint16_t consecutive_silent_seconds = 0;
   static bool display_is_on = true;
   static uint32_t audio_window_start_ms = millis();
+  static uint64_t debug_sum_squares_ch0 = 0;
+  static uint64_t debug_sum_squares_ch1 = 0;
+  static uint32_t debug_peak_ch0 = 0;
+  static uint32_t debug_peak_ch1 = 0;
+  static uint8_t debug_frames_accumulated = 0;
+  static uint32_t last_debug_frame_sequence = 0;
 
   FrameMetrics frame = {};
   uint32_t vu_rectified_ch0_q8 = 0;
@@ -670,6 +1018,9 @@ void loop()
     uint8_t ready_index = ready_metrics_index;
     frame.sum_squares_ch0 = metric_buffers[ready_index].sum_squares_ch0;
     frame.sum_squares_ch1 = metric_buffers[ready_index].sum_squares_ch1;
+    frame.max_peak_ch0 = metric_buffers[ready_index].max_peak_ch0;
+    frame.max_peak_ch1 = metric_buffers[ready_index].max_peak_ch1;
+    frame.sequence = metric_buffers[ready_index].sequence;
     vu_rectified_ch0_q8 = vu_rectified_stage2_ch0_q8;
     vu_rectified_ch1_q8 = vu_rectified_stage2_ch1_q8;
     vu_rectified_sum_q8 = vu_rectified_stage2_sum_q8;
@@ -678,6 +1029,49 @@ void loop()
     display_frame_triggered = true;
   }
   interrupts();
+
+  if (debug_info_mode && display_frame_triggered)
+  {
+    if (last_debug_frame_sequence != 0 &&
+        frame.sequence != last_debug_frame_sequence + 1)
+    {
+      debug_sum_squares_ch0 = 0;
+      debug_sum_squares_ch1 = 0;
+      debug_peak_ch0 = 0;
+      debug_peak_ch1 = 0;
+      debug_frames_accumulated = 0;
+    }
+    last_debug_frame_sequence = frame.sequence;
+
+    debug_sum_squares_ch0 += frame.sum_squares_ch0;
+    debug_sum_squares_ch1 += frame.sum_squares_ch1;
+    if (frame.max_peak_ch0 > debug_peak_ch0)
+      debug_peak_ch0 = frame.max_peak_ch0;
+    if (frame.max_peak_ch1 > debug_peak_ch1)
+      debug_peak_ch1 = frame.max_peak_ch1;
+    debug_frames_accumulated++;
+
+    if (debug_frames_accumulated >= DEBUG_STATS_FRAMES)
+    {
+      latest_debug_stats = calculate_debug_stats(
+          debug_sum_squares_ch0, debug_sum_squares_ch1,
+          debug_peak_ch0, debug_peak_ch1);
+      latest_debug_stats_valid = true;
+      if (debug_stats_exceed_max_13_db(latest_debug_stats))
+        over_range_warning_visible = !over_range_warning_visible;
+      else
+        over_range_warning_visible = false;
+      debug_stats_dirty = true;
+      debug_sum_squares_ch0 = 0;
+      debug_sum_squares_ch1 = 0;
+      debug_peak_ch0 = 0;
+      debug_peak_ch1 = 0;
+      debug_frames_accumulated = 0;
+    }
+  }
+
+  if (debug_info_mode && update_rel_button(millis()))
+    debug_stats_dirty = true;
 
   if (display_frame_triggered)
   {
@@ -698,6 +1092,8 @@ void loop()
     int16_t final_vu_db_ch1 = value_to_db(calibrated_vu_ch1);
     int16_t final_vu_db_sum = value_to_db(calibrated_vu_sum);
     int16_t final_vu_db_diff = value_to_db(calibrated_vu_diff);
+    latest_sum_db = final_vu_db_sum;
+    latest_difference_db = final_vu_db_diff;
 
     noInterrupts();
     pk_mask_ch0 = final_vu_db_ch0 == VU_DB_SILENCE;
@@ -760,12 +1156,13 @@ void loop()
         }
         else
         {
-          draw_block(L_R_HEIGHT, "L", "R");
-          draw_block(S_D_HEIGHT, "S", "D");
+          draw_legacy_layout();
         }
         digitalWrite(LCD_BACKLIGHT_PIN, HIGH);
         display_is_on = true;
         consecutive_silent_seconds = 0;
+        if (debug_info_mode)
+          debug_stats_dirty = true;
       }
 
       audio_window_start_ms = now_ms;
@@ -777,18 +1174,24 @@ void loop()
 
     if (display_is_on && should_update_display)
     {
+      const int left_right_height =
+          debug_info_mode ? DEBUG_L_R_HEIGHT : L_R_HEIGHT;
+      const int sum_diff_height =
+          debug_info_mode ? DEBUG_S_D_HEIGHT : S_D_HEIGHT;
+      const int row2_offset =
+          debug_info_mode ? DEBUG_BLOCK_ROW2_OFF : BLOCK_ROW2_OFF;
       create_bar(final_vu_db_ch0, display_peak_ch0);
       send_bar(new_display_mode ? 0 : 20,
-               new_display_mode ? NEW_L_BAR_Y : L_R_HEIGHT + BLOCK_ROW1_OFF);
+               new_display_mode ? NEW_L_BAR_Y : left_right_height + BLOCK_ROW1_OFF);
       create_bar(final_vu_db_ch1, display_peak_ch1);
       send_bar(new_display_mode ? 0 : 20,
-               new_display_mode ? NEW_R_BAR_Y : L_R_HEIGHT + BLOCK_ROW2_OFF);
+               new_display_mode ? NEW_R_BAR_Y : left_right_height + row2_offset);
       if (!new_display_mode)
       {
         create_bar(final_vu_db_sum, display_peak_sum);
-        send_bar(20, S_D_HEIGHT + BLOCK_ROW1_OFF);
+        send_bar(20, sum_diff_height + BLOCK_ROW1_OFF);
         create_bar(final_vu_db_diff, display_peak_diff);
-        send_bar(20, S_D_HEIGHT + BLOCK_ROW2_OFF);
+        send_bar(20, sum_diff_height + row2_offset);
       }
     }
 
@@ -812,7 +1215,7 @@ void loop()
     if (debug_info_mode && display_is_on && should_update_display)
     {
       draw_audio_metrics(new_display_mode ? 0 : 20,
-                         new_display_mode ? NEW_METRICS_Y : 205,
+                         new_display_mode ? NEW_METRICS_Y : DEBUG_METRICS_Y,
                          raw_rms_ch0, final_vu_db_ch0, display_peak_ch0,
                          raw_rms_ch1, final_vu_db_ch1, display_peak_ch1,
                          frame_work_percent);
@@ -837,5 +1240,48 @@ void loop()
     }
 
     last_frame_was_silent = is_silent_now;
+  }
+
+  if (debug_info_mode && display_is_on && debug_stats_dirty)
+  {
+    char header[64];
+    char left[64];
+    char right[64];
+    char relative_left[64];
+    char relative_right[64];
+    char bottom_line[64];
+    const bool over_max =
+        debug_stats_exceed_max_13_db(latest_debug_stats);
+    const bool under_min =
+        debug_stats_below_min_35_db(latest_debug_stats);
+    bool bottom_line_is_warning = false;
+    if (over_max)
+    {
+      bottom_line_is_warning = true;
+      if (over_range_warning_visible)
+        snprintf(bottom_line, sizeof(bottom_line),
+                 "OVER MAX 13Db. Reduce Input signal.");
+      else
+        bottom_line[0] = '\0';
+    }
+    else if (under_min)
+    {
+      bottom_line_is_warning = true;
+      snprintf(bottom_line, sizeof(bottom_line),
+               "Signal under -35 dB, readings are not precise.");
+    }
+    else
+    {
+      char sum_db[8];
+      char difference_db[8];
+      format_debug_db(sum_db, sizeof(sum_db), latest_sum_db);
+      format_debug_db(difference_db, sizeof(difference_db), latest_difference_db);
+      snprintf(bottom_line, sizeof(bottom_line),
+               "SUM %s dB    DIFF %s dB", sum_db, difference_db);
+    }
+    build_debug_stats_lines(header, left, right, relative_left, relative_right);
+    draw_debug_stats(header, left, right, relative_left, relative_right,
+                     bottom_line, bottom_line_is_warning, DEBUG_STATS_Y);
+    debug_stats_dirty = false;
   }
 }

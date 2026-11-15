@@ -265,7 +265,8 @@ void send_bar(int x, int y)
     send_buffer_dma(x, y, width, height);
 }
 
-static int draw_buffer_text(int x, int y, const char *text, uint16_t color)
+static int draw_buffer_text(int x, int y, const char *text, uint16_t color,
+                            int width)
 {
     while (*text) {
         char character = *text++;
@@ -275,10 +276,10 @@ static int draw_buffer_text(int x, int y, const char *text, uint16_t color)
         for (int row = 0; row < 7; row++) {
             for (int column = 0; column < 5; column++) {
                 if ((glyph[column] & (1 << (6 - row))) &&
-                    x + column < bar_width()) {
+                    x + column < width) {
                     int logicalColumn = x + column;
-                    int wireColumn = bar_width() - 1 - logicalColumn;
-                    uint32_t byteIndex = (y + row) * bar_width() * 2 + wireColumn * 2;
+                    int wireColumn = width - 1 - logicalColumn;
+                    uint32_t byteIndex = (y + row) * width * 2 + wireColumn * 2;
                     barTransferBuffer[byteIndex] = color >> 8;
                     barTransferBuffer[byteIndex + 1] = color & 0xFF;
                 }
@@ -293,7 +294,7 @@ static int draw_buffer_unsigned(int x, int y, uint32_t value, uint16_t color)
 {
     char valueText[11];
     snprintf(valueText, sizeof(valueText), "%lu", static_cast<unsigned long>(value));
-    return draw_buffer_text(x, y, valueText, color);
+    return draw_buffer_text(x, y, valueText, color, bar_width());
 }
 
 static int draw_buffer_db(int x, int y, int value, int threshold, uint16_t belowColor)
@@ -302,7 +303,7 @@ static int draw_buffer_db(int x, int y, int value, int threshold, uint16_t below
     char valueText[11];
     snprintf(valueText, sizeof(valueText), "%u", magnitude);
     uint16_t color = value < threshold ? belowColor : COLOR_RED;
-    return draw_buffer_text(x, y, valueText, color);
+    return draw_buffer_text(x, y, valueText, color, bar_width());
 }
 
 static int draw_audio_metrics_values(int x, uint32_t raw_rms, int vu_db, int pk_db)
@@ -324,12 +325,39 @@ void draw_audio_metrics(int x, int y,
     }
 
     int cursor = draw_audio_metrics_values(0, raw_rms_ch0, vu_db_ch0, pk_db_ch0);
-    cursor = draw_buffer_text(cursor + 6, 0, "   ", COLOR_WHITE);
+    cursor = draw_buffer_text(cursor + 6, 0, "   ", COLOR_WHITE, bar_width());
     cursor = draw_audio_metrics_values(cursor, raw_rms_ch1, vu_db_ch1, pk_db_ch1);
     cursor = draw_buffer_unsigned(cursor + 6, 0, frame_work_percent, COLOR_WHITE);
-    draw_buffer_text(cursor, 0, "%", COLOR_WHITE);
+    draw_buffer_text(cursor, 0, "%", COLOR_WHITE, bar_width());
 
     send_buffer_dma(x, y, bar_width(), METRICS_HEIGHT);
+}
+
+static void draw_debug_stats_row(const char *text, int y, uint16_t color)
+{
+    const int width = MAX_BAR_WIDTH;
+    const uint32_t rowBufferBytes = width * 8 * 2;
+    for (uint32_t byteIndex = 0; byteIndex < rowBufferBytes; byteIndex++)
+        barTransferBuffer[byteIndex] = 0;
+    if (text[0] != '\0')
+        draw_buffer_text(0, 0, text, color, width);
+    send_buffer_dma(0, y, width, 8);
+}
+
+void draw_debug_stats(const char *header, const char *left, const char *right,
+                      const char *relative_left, const char *relative_right,
+                      const char *bottom_line, bool bottom_line_is_warning,
+                      int y)
+{
+    const char *rows[] = {
+        header, left, right, relative_left, relative_right, bottom_line};
+    const uint16_t bottom_color =
+        static_cast<uint16_t>(bottom_line_is_warning ? COLOR_RED : COLOR_BLUE);
+    const uint16_t colors[] = {
+        COLOR_YELLOW, COLOR_WHITE, COLOR_WHITE,
+        COLOR_GREEN, COLOR_GREEN, bottom_color};
+    for (uint8_t row = 0; row < sizeof(rows) / sizeof(rows[0]); row++)
+        draw_debug_stats_row(rows[row], y + row * 10, colors[row]);
 }
 
 void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi)

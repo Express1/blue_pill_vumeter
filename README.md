@@ -1,14 +1,17 @@
 # Blue Pill STM32F103 VU Meter and Peak Meter
 
-Stereo audio VU and peak meter firmware for an STM32F103C8T6 "Blue Pill" board and a 320×240 ILI9341 SPI TFT. The firmware samples two audio inputs with the STM32 ADCs and DMA, then displays smoothed VU levels and peak readings. It also includes optional sum/difference meters and a serial debug display mode.
+Stereo audio VU and peak meter firmware for an STM32F103C8T6 "Blue Pill" board and a 320×240 ILI9341 SPI TFT. The firmware samples two audio inputs with the STM32 ADCs and DMA, then displays smoothed VU levels and peak readings. It also includes optional sum/difference meters and a millivoltmeter debug mode.
 
 ![3D view of the VU meter PCB](hardware/vu_stm_3d_pcb.jpg)
 
 ## Features
 
 - Stereo audio metering with VU ballistics and a raw-sample peak envelope updated per 120-sample DMA block, followed by IEC Type I decay.
-- Selectable legacy `-40..+14 dB` and newer `-30..+14 dB` scales.
-- Optional sum/difference meters and a simplified linear-value scale.
+- Selectable `-40..+14 dB` and `-30..+14 dB` scales.
+- Optional audio-frequency stereo millivoltmeter mode for practical RMS voltage measurements:
+  - Every 400 ms, reports L/R RMS voltage, dB relative to 300 mV RMS, peak, peak-to-peak, and linear crest factor (`Vp/RMS`).Shows Sum/Difference meter dB values also.
+  - Press `PB12` to capture a REL reference and show the relative L/R values; press again to hide them.
+  - The useful measurement range is -35 dB to +13 dB; the display warns when either channel is outside this range. A Red warning indicate input above +13 dB or below -35 dB. Set the input signal beween these limits to use the millivoltmeter readings.
 - Display backlight turns off after five minutes of silence.
 - PCB manufacturing files, a schematic, and prebuilt firmware are in [`hardware/`](hardware/).
 
@@ -20,6 +23,7 @@ The project is configured for:
 - 320×240 ILI9341 SPI TFT.
 - Left and right audio inputs at `PA0` and `PA1`.
 - Startup display selection inputs at `PB5` and `PB4` (both use internal pull-ups).
+- Debug-mode relative button input at `PB12` (internal pull-up; button connects to ground).
 
 The TFT connections used by the firmware are:
 
@@ -48,26 +52,16 @@ Set the selector levels before powering or resetting the board to change modes.
 
 ## Build and upload
 
-Install [PlatformIO Core](https://platformio.org/install/cli) and ensure the board is connected to an ST-Link programmer. From the repository root:
+Install [Visual Studio Code](https://code.visualstudio.com/) and the
+[PlatformIO IDE extension](https://marketplace.visualstudio.com/items?itemName=platformio.platformio-ide).
+Open this repository folder in VS Code and allow PlatformIO to initialize the
+project. Connect the board using an ST-Link programmer.
 
-```sh
-pio run
-pio run --target upload
-```
+In the PlatformIO sidebar, expand **Project Tasks → bluepill_f103c8 → General**,
+then select **Build** or **Upload**. For debug serial output, select
+**Monitor**; the project configures it for 115200 baud.
 
-The project environment is `bluepill_f103c8`; the configuration selects the STM32Duino Arduino core and ST-Link upload protocol. To build explicitly for this environment:
-
-```sh
-pio run --environment bluepill_f103c8
-```
-
-For the debug startup mode, open the serial monitor at 115200 baud:
-
-```sh
-pio device monitor --baud 115200
-```
-
-The prebuilt `firmware.bin` and `firmware.elf` files are provided in [`hardware/`](hardware/). Rebuilding from source is recommended when changing the firmware.
+The prebuilt `firmware.bin` and `firmware.elf` files are provided in [`hardware/`](hardware/). Rebuilding from source is necessary when changing the source code.
 
 ## Hardware files
 
@@ -92,3 +86,5 @@ Bug reports and questions can be filed in the [GitHub Issues](https://github.com
 ## License
 
 This project, including its firmware and hardware design files, is licensed under the GNU General Public License v3.0 or any later version. See [LICENSE](LICENSE) for the full license text.
+
+Created by Radu C with the help of Copilot.

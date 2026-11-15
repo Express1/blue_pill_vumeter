@@ -25,5 +25,9 @@ void draw_audio_metrics(int x, int y,
                         uint32_t raw_rms_ch0, int vu_db_ch0, int pk_db_ch0,
                         uint32_t raw_rms_ch1, int vu_db_ch1, int pk_db_ch1,
                         uint32_t frame_work_percent);
+void draw_debug_stats(const char *header, const char *left, const char *right,
+                      const char *relative_left, const char *relative_right,
+                      const char *bottom_line, bool bottom_line_is_warning,
+                      int y);
 
 #endif
