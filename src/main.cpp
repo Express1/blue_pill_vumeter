@@ -506,11 +506,19 @@ static void update_peak_envelope(uint32_t block_peak,
                                  volatile int16_t &peak_db,
                                  volatile uint32_t &hold_blocks,
                                  volatile int32_t &decay_accum,
-                                 bool suppress_attack)
+                                 bool clamp_peak)
 {
+  if (clamp_peak)
+  {
+    peak_db = VU_DB_SILENCE;
+    hold_blocks = 0;
+    decay_accum = 0;
+    return;
+  }
+
   const int16_t instant_peak_db =
-      suppress_attack || block_peak <= 3 ? VU_DB_SILENCE : value_to_db(block_peak);
-  if (!suppress_attack && instant_peak_db >= peak_db)
+      block_peak <= 3 ? VU_DB_SILENCE : value_to_db(block_peak);
+  if (instant_peak_db >= peak_db)
   {
     peak_db = instant_peak_db;
     hold_blocks = CONFIG_PK_HOLD_BLOCKS;
