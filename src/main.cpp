@@ -1,18 +1,21 @@
 // Startup display selection: PB5/PB4 use INPUT_PULLUP and are sampled once.
-// 11 selects the -40..+14 dB display with sum and differnce also
-// 10 selects the -30..+14 dB display.
-// 01 selects the -30..+14 display with a simplified linear-value scale in Watts
-// 00 Debug plus the -40..+14 dB display with sum and differnce also
+// 00 selects the -40..+14 dB display with sum and difference meters.
+// 01 selects the -30..+14 dB display.
+// 10 selects the -30..+14 dB display with a simplified linear-value scale.
+// 11 selects debug mode with the -40..+14 dB display and sum/difference.
 #include "Arduino.h"
 #include "ili_driver.h"
 #include <SPI.h>
 #include <string.h>
 #include <math.h>
-
+#define VERSION "0.2"
 #define SAMPLES_PER_BLOCK 120
 #define TOTAL_BUF_LEN (SAMPLES_PER_BLOCK * 2)
 #define BLOCKS_PER_DISPLAY 64
 #define TOTAL_SAMPLES (SAMPLES_PER_BLOCK * BLOCKS_PER_DISPLAY) // 7,680 samples
+#define AUDIO_SAMPLE_RATE_HZ 192000UL
+#define FREQUENCY_CROSSING_HYSTERESIS 8
+#define FREQUENCY_STALE_WINDOWS 4
 #define DEBUG_STATS_FRAMES 10
 #define REL_BUTTON_PIN PB12
 #define DEBUG_STATS_Y 154
@@ -25,6 +28,7 @@
 // turn off display if the audio is silent for this many seconds
 #define DISPLAY_OFF_SILENCE_SECONDS 300
 #define AUDIO_FRAMES_PER_SECOND 25
+#define FREQUENCY_WINDOW_FRAMES AUDIO_FRAMES_PER_SECOND
 #define AUDIO_FRAMES_REQUIRED 20
 
 // ==========================================================
@@ -94,6 +98,24 @@ static bool last_frame_was_silent = false;
 uint32_t dc_accum_ch0 = 131072; // Initialized to midscale 2048 * 64
 uint32_t dc_accum_ch1 = 131072;
 
+struct FrequencyFrameMetrics
+{
+  uint32_t crossing_count;
+  uint32_t first_sample_index;
+  uint32_t last_sample_index;
+  uint16_t first_sample_fraction_q16;
+  uint16_t last_sample_fraction_q16;
+};
+
+struct DmaFrequencyMetrics
+{
+  uint32_t crossing_count;
+  uint32_t first_sample_index;
+  uint32_t last_sample_index;
+  uint32_t first_sample_pair;
+  uint32_t last_sample_pair;
+};
+
 struct FrameMetrics
 {
   uint64_t sum_squares_ch0;
@@ -101,6 +123,8 @@ struct FrameMetrics
   uint32_t max_peak_ch0;
   uint32_t max_peak_ch1;
   uint32_t sequence;
+  DmaFrequencyMetrics frequency_ch0;
+  DmaFrequencyMetrics frequency_ch1;
 };
 
 volatile FrameMetrics metric_buffers[2] = {};
@@ -108,6 +132,11 @@ volatile uint8_t active_metrics_index = 0;
 volatile uint8_t ready_metrics_index = 0;
 volatile bool frame_metrics_ready = false;
 static uint32_t completed_frame_sequence = 0;
+static uint32_t audio_sample_index = 0;
+static int32_t previous_ac_ch0 = 0;
+static int32_t previous_ac_ch1 = 0;
+static bool frequency_crossing_armed_ch0 = false;
+static bool frequency_crossing_armed_ch1 = false;
 
 struct DebugAudioChannelStats
 {
@@ -116,7 +145,9 @@ struct DebugAudioChannelStats
   int32_t peak_millivolts;
   int32_t peak_to_peak_millivolts;
   int32_t crest_factor_hundredths;
+  int32_t frequency_hundredths;
   bool signal_valid;
+  bool frequency_valid;
 };
 
 struct DebugAudioStats
@@ -308,6 +339,18 @@ static void draw_simple_scale(int top_label_y, int line_y, bool ticks_above_line
   }
 }
 
+static void draw_startup_splash()
+{
+  const char *copyright = "Bue Pill VuMeter @2026 Radu C Version " VERSION;
+  const char *repository =
+      "https://github.com/Express1/blue_pill_vumeter";
+  const int copyright_width = static_cast<int>(strlen(copyright)) * 6 - 1;
+  const int repository_width = static_cast<int>(strlen(repository)) * 6 - 1;
+
+  ili_drawString((320 - copyright_width) / 2, 218, copyright, COLOR_YELLOW);
+  ili_drawString((320 - repository_width) / 2, 230, repository, COLOR_YELLOW);
+}
+
 static void draw_new_layout(bool simple_scale)
 {
   if (simple_scale)
@@ -360,11 +403,11 @@ void setup()
 
   pinMode(DISPLAY_SELECT_PB5, INPUT_PULLUP);
   pinMode(DISPLAY_SELECT_PB4, INPUT_PULLUP);
-  const bool pb5_high = digitalRead(DISPLAY_SELECT_PB5) == HIGH;
-  const bool pb4_high = digitalRead(DISPLAY_SELECT_PB4) == HIGH;
-  new_display_mode = pb5_high != pb4_high;
-  simple_scale_mode = !pb5_high && pb4_high;
-  debug_info_mode = !pb5_high && !pb4_high;
+  const bool pb5_active = digitalRead(DISPLAY_SELECT_PB5) == LOW;
+  const bool pb4_active = digitalRead(DISPLAY_SELECT_PB4) == LOW;
+  new_display_mode = pb5_active != pb4_active;
+  simple_scale_mode = !pb5_active && pb4_active;
+  debug_info_mode = !pb5_active && !pb4_active;
   if (debug_info_mode)
   {
     pinMode(REL_BUTTON_PIN, INPUT_PULLUP);
@@ -379,16 +422,6 @@ void setup()
 
   ili_init();
   setup_spi_dma();
-
-  ili_fill(0x0000);
-  if (new_display_mode)
-  {
-    draw_new_layout(simple_scale_mode);
-  }
-  else
-  {
-    draw_legacy_layout();
-  }
 
   // 1. Clock Power Declarations
   __HAL_RCC_ADC1_CLK_ENABLE();
@@ -473,6 +506,19 @@ void setup()
 
   HAL_ADCEx_MultiModeStart_DMA(&hadc1, (uint32_t *)adc_dma_buffer, TOTAL_BUF_LEN);
   HAL_TIM_Base_Start(&htim3);
+
+  ili_fill(0x0000);
+  draw_startup_splash();
+  delay(3000);
+  ili_fill(0x0000);
+  if (new_display_mode)
+  {
+    draw_new_layout(simple_scale_mode);
+  }
+  else
+  {
+    draw_legacy_layout();
+  }
 }
 
 static inline void update_vu_average(uint32_t target_q8, uint32_t &average_q8)
@@ -489,6 +535,25 @@ static inline void update_vu_average(uint32_t target_q8, uint32_t &average_q8)
 
 uint32_t integer_sqrt(uint64_t n);
 int16_t value_to_db(uint32_t val);
+
+static const uint16_t DB_THRESHOLD_SAMPLES[] = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12,                                     // -40..-31
+    13, 15, 16, 18, 21, 23, 26, 29, 33, 37, 41, 46, 52, 58, 65, 73,
+    82, 92, 104, 116, 130, 146, 164, 184, 207, 232, 260, 292, 327,
+    367, 412, 462, 519, 582, 653, 733, 822, 922, 1035, 1161, 1303,
+    1462, 1640, 1841, 2065};
+
+static inline uint16_t peak_attack_threshold(int16_t peak_db)
+{
+  int index = peak_db - VU_DB_FLOOR;
+  if (index < 0)
+    index = 0;
+  const int last_index =
+      sizeof(DB_THRESHOLD_SAMPLES) / sizeof(DB_THRESHOLD_SAMPLES[0]) - 1;
+  if (index > last_index)
+    index = last_index;
+  return DB_THRESHOLD_SAMPLES[index];
+}
 
 static inline int32_t rounded_half(int32_t value)
 {
@@ -516,14 +581,27 @@ static void update_peak_envelope(uint32_t block_peak,
     return;
   }
 
-  const int16_t instant_peak_db =
-      block_peak <= 3 ? VU_DB_SILENCE : value_to_db(block_peak);
-  if (instant_peak_db >= peak_db)
+  const int16_t current_peak_db = peak_db;
+  if (block_peak <= 3)
   {
-    peak_db = instant_peak_db;
-    hold_blocks = CONFIG_PK_HOLD_BLOCKS;
-    decay_accum = 0;
-    return;
+    if (VU_DB_SILENCE >= current_peak_db)
+    {
+      peak_db = VU_DB_SILENCE;
+      hold_blocks = CONFIG_PK_HOLD_BLOCKS;
+      decay_accum = 0;
+      return;
+    }
+  }
+  else if (block_peak >= peak_attack_threshold(current_peak_db))
+  {
+    const int16_t instant_peak_db = value_to_db(block_peak);
+    if (instant_peak_db >= current_peak_db)
+    {
+      peak_db = instant_peak_db;
+      hold_blocks = CONFIG_PK_HOLD_BLOCKS;
+      decay_accum = 0;
+      return;
+    }
   }
 
   if (hold_blocks > 0)
@@ -531,7 +609,7 @@ static void update_peak_envelope(uint32_t block_peak,
     hold_blocks--;
     return;
   }
-  if (peak_db <= VU_DB_SILENCE)
+  if (current_peak_db <= VU_DB_SILENCE)
     return;
 
   decay_accum += CONFIG_PK_DECAY_STEP_FRAC;
@@ -548,6 +626,61 @@ static void update_peak_envelope(uint32_t block_peak,
   }
 }
 
+static inline uint16_t rising_crossing_fraction_q16(int32_t previous,
+                                                    int32_t current,
+                                                    int32_t crossing_level)
+{
+  const uint32_t distance = static_cast<uint32_t>(current - previous);
+  const uint32_t offset =
+      static_cast<uint32_t>(crossing_level - previous) << 16;
+  return static_cast<uint16_t>((offset + distance / 2) / distance);
+}
+
+static inline int32_t unpack_signed_sample(uint32_t packed_sample)
+{
+  const uint32_t sample = packed_sample & 0xFFFF;
+  return sample & 0x8000
+      ? static_cast<int32_t>(sample) - 0x10000
+      : static_cast<int32_t>(sample);
+}
+
+static inline void record_rising_crossing(DmaFrequencyMetrics &metrics,
+                                          uint32_t sample_index,
+                                          int32_t previous,
+                                          int32_t current)
+{
+  const uint32_t sample_pair =
+      (static_cast<uint32_t>(static_cast<uint16_t>(previous)) << 16) |
+      static_cast<uint16_t>(current);
+  if (metrics.crossing_count == 0)
+  {
+    metrics.first_sample_index = sample_index;
+    metrics.first_sample_pair = sample_pair;
+  }
+  metrics.last_sample_index = sample_index;
+  metrics.last_sample_pair = sample_pair;
+  metrics.crossing_count++;
+}
+
+static void copy_frequency_metrics(FrequencyFrameMetrics &destination,
+                                   const volatile DmaFrequencyMetrics &source)
+{
+  destination.crossing_count = source.crossing_count;
+  if (source.crossing_count == 0)
+    return;
+
+  destination.first_sample_index = source.first_sample_index;
+  destination.last_sample_index = source.last_sample_index;
+  destination.first_sample_fraction_q16 = rising_crossing_fraction_q16(
+      unpack_signed_sample(source.first_sample_pair >> 16),
+      unpack_signed_sample(source.first_sample_pair),
+      FREQUENCY_CROSSING_HYSTERESIS);
+  destination.last_sample_fraction_q16 = rising_crossing_fraction_q16(
+      unpack_signed_sample(source.last_sample_pair >> 16),
+      unpack_signed_sample(source.last_sample_pair),
+      FREQUENCY_CROSSING_HYSTERESIS);
+}
+
 static void process_dma_block(uint32_t source_offset)
 {
   FrameMetrics &metrics = const_cast<FrameMetrics &>(metric_buffers[active_metrics_index]);
@@ -558,7 +691,7 @@ static void process_dma_block(uint32_t source_offset)
   uint32_t block_sum_ch0 = 0;
   uint32_t block_sum_ch1 = 0;
   uint32_t sum_abs_ch0 = 0, sum_abs_ch1 = 0, sum_abs_sum = 0, sum_abs_diff = 0;
-  uint64_t sum_sq_ch0 = 0, sum_sq_ch1 = 0;
+  uint32_t sum_sq_ch0 = 0, sum_sq_ch1 = 0;
   uint32_t block_peak_ch0 = 0;
   uint32_t block_peak_ch1 = 0;
   uint32_t block_peak_sum = 0;
@@ -577,13 +710,41 @@ static void process_dma_block(uint32_t source_offset)
     int32_t ac_sum = rounded_half(ac_ch0 + ac_ch1);
     int32_t ac_diff = rounded_half(ac_ch0 - ac_ch1);
 
+    if (debug_info_mode)
+    {
+      const uint32_t current_sample_index = audio_sample_index++;
+      if (ac_ch0 <= -FREQUENCY_CROSSING_HYSTERESIS)
+        frequency_crossing_armed_ch0 = true;
+      if (frequency_crossing_armed_ch0 &&
+          previous_ac_ch0 <= FREQUENCY_CROSSING_HYSTERESIS &&
+          ac_ch0 > FREQUENCY_CROSSING_HYSTERESIS)
+      {
+        record_rising_crossing(metrics.frequency_ch0, current_sample_index - 1,
+                               previous_ac_ch0, ac_ch0);
+        frequency_crossing_armed_ch0 = false;
+      }
+      previous_ac_ch0 = ac_ch0;
+
+      if (ac_ch1 <= -FREQUENCY_CROSSING_HYSTERESIS)
+        frequency_crossing_armed_ch1 = true;
+      if (frequency_crossing_armed_ch1 &&
+          previous_ac_ch1 <= FREQUENCY_CROSSING_HYSTERESIS &&
+          ac_ch1 > FREQUENCY_CROSSING_HYSTERESIS)
+      {
+        record_rising_crossing(metrics.frequency_ch1, current_sample_index - 1,
+                               previous_ac_ch1, ac_ch1);
+        frequency_crossing_armed_ch1 = false;
+      }
+      previous_ac_ch1 = ac_ch1;
+    }
+
     uint32_t abs_ch0 = ac_ch0 < 0 ? -ac_ch0 : ac_ch0;
     uint32_t abs_ch1 = ac_ch1 < 0 ? -ac_ch1 : ac_ch1;
     uint32_t abs_sum = ac_sum < 0 ? -ac_sum : ac_sum;
     uint32_t abs_diff = ac_diff < 0 ? -ac_diff : ac_diff;
 
-    sum_sq_ch0 += (int64_t)ac_ch0 * ac_ch0;
-    sum_sq_ch1 += (int64_t)ac_ch1 * ac_ch1;
+    sum_sq_ch0 += static_cast<uint32_t>(ac_ch0 * ac_ch0);
+    sum_sq_ch1 += static_cast<uint32_t>(ac_ch1 * ac_ch1);
     sum_abs_ch0 += abs_ch0;
     sum_abs_ch1 += abs_ch1;
     sum_abs_sum += abs_sum;
@@ -653,6 +814,8 @@ static void process_dma_block(uint32_t source_offset)
     metric_buffers[active_metrics_index].sum_squares_ch1 = 0;
     metric_buffers[active_metrics_index].max_peak_ch0 = 0;
     metric_buffers[active_metrics_index].max_peak_ch1 = 0;
+    metric_buffers[active_metrics_index].frequency_ch0.crossing_count = 0;
+    metric_buffers[active_metrics_index].frequency_ch1.crossing_count = 0;
     ready_metrics_index = completed_index;
     frame_metrics_ready = true;
     frame_block_counter = 0;
@@ -698,6 +861,55 @@ static int32_t rounded_hundredths(double value)
 {
   const double scaled = value * 100.0;
   return static_cast<int32_t>(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+}
+
+static void accumulate_frequency_metrics(FrequencyFrameMetrics &accumulated,
+                                         const FrequencyFrameMetrics &frame)
+{
+  if (frame.crossing_count == 0)
+    return;
+
+  if (accumulated.crossing_count == 0)
+  {
+    accumulated.first_sample_index = frame.first_sample_index;
+    accumulated.first_sample_fraction_q16 =
+        frame.first_sample_fraction_q16;
+  }
+  accumulated.crossing_count += frame.crossing_count;
+  accumulated.last_sample_index = frame.last_sample_index;
+  accumulated.last_sample_fraction_q16 = frame.last_sample_fraction_q16;
+}
+
+static bool calculate_frequency_hundredths(
+    const FrequencyFrameMetrics &crossings, int32_t &frequency_hundredths)
+{
+  if (crossings.crossing_count < 3)
+    return false;
+
+  const uint32_t sample_delta =
+      crossings.last_sample_index - crossings.first_sample_index;
+  const int32_t fraction_delta =
+      static_cast<int32_t>(crossings.last_sample_fraction_q16) -
+      crossings.first_sample_fraction_q16;
+  const int64_t elapsed_q16 =
+      (static_cast<int64_t>(sample_delta) << 16) + fraction_delta;
+  if (elapsed_q16 <= 0)
+    return false;
+
+  const uint64_t cycle_count = crossings.crossing_count - 1;
+  const uint64_t numerator =
+      cycle_count * AUDIO_SAMPLE_RATE_HZ * 100ULL * 65536ULL;
+  const uint64_t measured_frequency_hundredths =
+      (numerator + static_cast<uint64_t>(elapsed_q16) / 2) /
+      static_cast<uint64_t>(elapsed_q16);
+  if (measured_frequency_hundredths == 0 ||
+      measured_frequency_hundredths >=
+          (AUDIO_SAMPLE_RATE_HZ / 2) * 100ULL)
+    return false;
+
+  frequency_hundredths =
+      static_cast<int32_t>(measured_frequency_hundredths);
+  return true;
 }
 
 static DebugAudioChannelStats calculate_channel_debug_stats(
@@ -835,14 +1047,16 @@ static void append_integer_field(char *line, size_t &position,
 static void append_debug_stats_header_channel(char *line, size_t &position)
 {
   append_padded_field(line, position, 6, "RMSmV");
-  append_literal(line, position, "    ");
+  append_literal(line, position, " ");
   append_padded_field(line, position, 5, "dB");
-  append_literal(line, position, "    ");
+  append_literal(line, position, " ");
   append_padded_field(line, position, 6, "Vp");
-  append_literal(line, position, "    ");
+  append_literal(line, position, " ");
   append_padded_field(line, position, 6, "Vpp");
-  append_literal(line, position, "    ");
+  append_literal(line, position, " ");
   append_padded_field(line, position, 5, "Crest");
+  append_literal(line, position, " ");
+  append_padded_field(line, position, 8, "Hz");
 }
 
 static void append_debug_stats_channel(char *line, size_t &position,
@@ -850,20 +1064,26 @@ static void append_debug_stats_channel(char *line, size_t &position,
 {
   append_hundredths_field(line, position, 6,
                           stats.rms_millivolts_hundredths, false);
-  append_literal(line, position, "    ");
+  append_literal(line, position, " ");
   if (stats.signal_valid)
     append_hundredths_field(line, position, 5, stats.db_hundredths, false);
   else
     append_padded_field(line, position, 5, "---");
-  append_literal(line, position, "    ");
+  append_literal(line, position, " ");
   append_integer_field(line, position, 6, stats.peak_millivolts, false);
-  append_literal(line, position, "    ");
+  append_literal(line, position, " ");
   append_integer_field(line, position, 6, stats.peak_to_peak_millivolts, false);
-  append_literal(line, position, "    ");
+  append_literal(line, position, " ");
   if (stats.signal_valid)
     append_hundredths_field(line, position, 5, stats.crest_factor_hundredths, false);
   else
     append_padded_field(line, position, 5, "---");
+  append_literal(line, position, " ");
+  if (stats.frequency_valid)
+    append_hundredths_field(line, position, 8,
+                            stats.frequency_hundredths, false);
+  else
+    append_padded_field(line, position, 8, "---");
 }
 
 static void append_relative_stats_channel(char *line, size_t &position,
@@ -874,18 +1094,18 @@ static void append_relative_stats_channel(char *line, size_t &position,
       line, position, 6,
       current.rms_millivolts_hundredths - reference.rms_millivolts_hundredths,
       true);
-  append_literal(line, position, "    ");
+  append_literal(line, position, " ");
   if (current.signal_valid && reference.signal_valid)
     append_hundredths_field(line, position, 5,
                             current.db_hundredths - reference.db_hundredths,
                             true);
   else
     append_padded_field(line, position, 5, "---");
-  append_literal(line, position, "    ");
+  append_literal(line, position, " ");
   append_integer_field(line, position, 6,
                        current.peak_millivolts - reference.peak_millivolts,
                        true);
-  append_literal(line, position, "    ");
+  append_literal(line, position, " ");
   append_integer_field(line, position, 6,
                        current.peak_to_peak_millivolts -
                            reference.peak_to_peak_millivolts,
@@ -896,17 +1116,17 @@ static void build_debug_stats_lines(char *header, char *left, char *right,
                                     char *relative_left, char *relative_right)
 {
   size_t position = 0;
-  append_literal(header, position, "     ");
+  append_literal(header, position, "  ");
   append_debug_stats_header_channel(header, position);
   header[position] = '\0';
 
   position = 0;
-  append_literal(left, position, "L    ");
+  append_literal(left, position, "L ");
   append_debug_stats_channel(left, position, latest_debug_stats.left);
   left[position] = '\0';
 
   position = 0;
-  append_literal(right, position, "R    ");
+  append_literal(right, position, "R ");
   append_debug_stats_channel(right, position, latest_debug_stats.right);
   right[position] = '\0';
 
@@ -970,23 +1190,16 @@ static void format_debug_db(char *text, size_t text_size, int16_t value)
 
 // Binary search table lookup for -40 through +13 dB, with +14 as the ceiling.
 int16_t value_to_db(uint32_t val) {
-    // The first 10 entries (-40..-31) extend the scale below the original -30 dB range.
-    static const uint16_t t[] = {
-      3, 4, 5, 6, 7, 8, 9, 10, 11, 12,                                     // -40..-31
-      13, 15, 16, 18, 21, 23, 26, 29, 33, 37, 41, 46, 52, 58, 65, 73,
-      82, 92, 104, 116, 130, 146, 164, 184, 207, 232, 260, 292, 327,
-      367, 412, 462, 519, 582, 653, 733, 822, 922, 1035, 1161, 1303,
-      1462, 1640, 1841, 2065
-    };
-    const int N = sizeof(t) / sizeof(t[0]);   // 55
+    const int N =
+        sizeof(DB_THRESHOLD_SAMPLES) / sizeof(DB_THRESHOLD_SAMPLES[0]);
 
-    if (val < t[0]) return VU_DB_SILENCE;       // below the display range
-    if (val >= t[N - 1]) return VU_DB_CEILING;  // hard ceiling
+    if (val < DB_THRESHOLD_SAMPLES[0]) return VU_DB_SILENCE;
+    if (val >= DB_THRESHOLD_SAMPLES[N - 1]) return VU_DB_CEILING;
 
     int lo = 1, hi = N - 1;
     while (lo < hi) {
         int mid = (lo + hi) >> 1;
-        if (val < t[mid]) hi = mid;
+        if (val < DB_THRESHOLD_SAMPLES[mid]) hi = mid;
         else lo = mid + 1;
     }
 
@@ -1008,10 +1221,19 @@ void loop()
   static uint64_t debug_sum_squares_ch1 = 0;
   static uint32_t debug_peak_ch0 = 0;
   static uint32_t debug_peak_ch1 = 0;
+  static FrequencyFrameMetrics debug_frequency_ch0 = {};
+  static FrequencyFrameMetrics debug_frequency_ch1 = {};
+  static uint8_t frequency_empty_windows_ch0 = 0;
+  static uint8_t frequency_empty_windows_ch1 = 0;
+  static uint8_t frequency_frames_accumulated = 0;
+  static bool frequency_crossing_seen_window_ch0 = false;
+  static bool frequency_crossing_seen_window_ch1 = false;
   static uint8_t debug_frames_accumulated = 0;
   static uint32_t last_debug_frame_sequence = 0;
 
   FrameMetrics frame = {};
+  FrequencyFrameMetrics frame_frequency_ch0 = {};
+  FrequencyFrameMetrics frame_frequency_ch1 = {};
   uint32_t vu_rectified_ch0_q8 = 0;
   uint32_t vu_rectified_ch1_q8 = 0;
   uint32_t vu_rectified_sum_q8 = 0;
@@ -1028,6 +1250,10 @@ void loop()
     frame.sum_squares_ch1 = metric_buffers[ready_index].sum_squares_ch1;
     frame.max_peak_ch0 = metric_buffers[ready_index].max_peak_ch0;
     frame.max_peak_ch1 = metric_buffers[ready_index].max_peak_ch1;
+    copy_frequency_metrics(frame_frequency_ch0,
+                           metric_buffers[ready_index].frequency_ch0);
+    copy_frequency_metrics(frame_frequency_ch1,
+                           metric_buffers[ready_index].frequency_ch1);
     frame.sequence = metric_buffers[ready_index].sequence;
     vu_rectified_ch0_q8 = vu_rectified_stage2_ch0_q8;
     vu_rectified_ch1_q8 = vu_rectified_stage2_ch1_q8;
@@ -1047,6 +1273,15 @@ void loop()
       debug_sum_squares_ch1 = 0;
       debug_peak_ch0 = 0;
       debug_peak_ch1 = 0;
+      debug_frequency_ch0 = {};
+      debug_frequency_ch1 = {};
+      frequency_empty_windows_ch0 = 0;
+      frequency_empty_windows_ch1 = 0;
+      frequency_frames_accumulated = 0;
+      frequency_crossing_seen_window_ch0 = false;
+      frequency_crossing_seen_window_ch1 = false;
+      latest_debug_stats.left.frequency_valid = false;
+      latest_debug_stats.right.frequency_valid = false;
       debug_frames_accumulated = 0;
     }
     last_debug_frame_sequence = frame.sequence;
@@ -1057,24 +1292,105 @@ void loop()
       debug_peak_ch0 = frame.max_peak_ch0;
     if (frame.max_peak_ch1 > debug_peak_ch1)
       debug_peak_ch1 = frame.max_peak_ch1;
+    accumulate_frequency_metrics(debug_frequency_ch0, frame_frequency_ch0);
+    accumulate_frequency_metrics(debug_frequency_ch1, frame_frequency_ch1);
+    frequency_crossing_seen_window_ch0 |=
+        frame_frequency_ch0.crossing_count > 0;
+    frequency_crossing_seen_window_ch1 |=
+        frame_frequency_ch1.crossing_count > 0;
     debug_frames_accumulated++;
 
     if (debug_frames_accumulated >= DEBUG_STATS_FRAMES)
     {
-      latest_debug_stats = calculate_debug_stats(
+      DebugAudioStats updated_debug_stats = calculate_debug_stats(
           debug_sum_squares_ch0, debug_sum_squares_ch1,
           debug_peak_ch0, debug_peak_ch1);
+      if (latest_debug_stats_valid)
+      {
+        updated_debug_stats.left.frequency_hundredths =
+            latest_debug_stats.left.frequency_hundredths;
+        updated_debug_stats.left.frequency_valid =
+            latest_debug_stats.left.frequency_valid;
+        updated_debug_stats.right.frequency_hundredths =
+            latest_debug_stats.right.frequency_hundredths;
+        updated_debug_stats.right.frequency_valid =
+            latest_debug_stats.right.frequency_valid;
+      }
+      latest_debug_stats = updated_debug_stats;
       latest_debug_stats_valid = true;
       if (debug_stats_exceed_max_13_db(latest_debug_stats))
         over_range_warning_visible = !over_range_warning_visible;
       else
         over_range_warning_visible = false;
+
+      char header[64];
+      char left[64];
+      char right[64];
+      char relative_left[64];
+      char relative_right[64];
+      build_debug_stats_lines(header, left, right, relative_left,
+                              relative_right);
+      Serial.println(left);
+      Serial.println(right);
+
       debug_stats_dirty = true;
       debug_sum_squares_ch0 = 0;
       debug_sum_squares_ch1 = 0;
       debug_peak_ch0 = 0;
       debug_peak_ch1 = 0;
       debug_frames_accumulated = 0;
+    }
+
+    frequency_frames_accumulated++;
+    if (frequency_frames_accumulated >= FREQUENCY_WINDOW_FRAMES)
+    {
+      frequency_empty_windows_ch0 = frequency_crossing_seen_window_ch0
+          ? 0
+          : (frequency_empty_windows_ch0 < FREQUENCY_STALE_WINDOWS
+                 ? frequency_empty_windows_ch0 + 1
+                 : FREQUENCY_STALE_WINDOWS);
+      frequency_empty_windows_ch1 = frequency_crossing_seen_window_ch1
+          ? 0
+          : (frequency_empty_windows_ch1 < FREQUENCY_STALE_WINDOWS
+                 ? frequency_empty_windows_ch1 + 1
+                 : FREQUENCY_STALE_WINDOWS);
+      frequency_crossing_seen_window_ch0 = false;
+      frequency_crossing_seen_window_ch1 = false;
+
+      int32_t frequency_hundredths = 0;
+      const bool frequency_valid_ch0 = calculate_frequency_hundredths(
+          debug_frequency_ch0, frequency_hundredths);
+      if (frequency_valid_ch0)
+      {
+        latest_debug_stats.left.frequency_hundredths = frequency_hundredths;
+        latest_debug_stats.left.frequency_valid = true;
+      }
+      else if (frequency_empty_windows_ch0 >= FREQUENCY_STALE_WINDOWS)
+      {
+        latest_debug_stats.left.frequency_valid = false;
+      }
+
+      frequency_hundredths = 0;
+      const bool frequency_valid_ch1 = calculate_frequency_hundredths(
+          debug_frequency_ch1, frequency_hundredths);
+      if (frequency_valid_ch1)
+      {
+        latest_debug_stats.right.frequency_hundredths = frequency_hundredths;
+        latest_debug_stats.right.frequency_valid = true;
+      }
+      else if (frequency_empty_windows_ch1 >= FREQUENCY_STALE_WINDOWS)
+      {
+        latest_debug_stats.right.frequency_valid = false;
+      }
+
+      if (debug_frequency_ch0.crossing_count >= 3 ||
+          frequency_empty_windows_ch0 >= FREQUENCY_STALE_WINDOWS)
+        debug_frequency_ch0 = {};
+      if (debug_frequency_ch1.crossing_count >= 3 ||
+          frequency_empty_windows_ch1 >= FREQUENCY_STALE_WINDOWS)
+        debug_frequency_ch1 = {};
+      frequency_frames_accumulated = 0;
+      debug_stats_dirty = true;
     }
   }
 
@@ -1203,6 +1519,7 @@ void loop()
       }
     }
 
+    /*
     if (debug_info_mode && should_update_display)
     {
       Serial.print(raw_rms_ch0);
@@ -1219,6 +1536,7 @@ void loop()
       Serial.print('\t');
       Serial.println(frame_work_percent);
     }
+    */
 
     if (debug_info_mode && display_is_on && should_update_display)
     {
@@ -1276,7 +1594,7 @@ void loop()
     {
       bottom_line_is_warning = true;
       snprintf(bottom_line, sizeof(bottom_line),
-               "Signal under -35 dB, readings are not precise.");
+               "Signal under -35 dB, readings may not be valid.");
     }
     else
     {
